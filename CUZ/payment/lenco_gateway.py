@@ -13,11 +13,21 @@ Notes:
 - Idempotency header is provided for init calls.
 - Provider auto-detection is implemented via prefix map; falls back to 'airtel'.
 """
-from CUZ.payment.firestore_adapter import log_collection_atomic
-from datetime import datetime
+from CUZ.payment.firestore_adapter import (
+    log_collection_atomic,
+    log_payout_atomic,
+    get_student_record,
+    create_pending_payment,
+    find_payment_record,
+    get_latest_pending_payment_for_student,
+    finalize_payment_and_unlock_atomic,
+)
+from datetime import datetime, timezone
 from google.cloud import firestore
 from CUZ.core.firebase import db
+from CUZ.core.security import get_student_or_admin
 import json
+import re
 import uuid
 import logging
 import asyncio
@@ -26,11 +36,9 @@ import hashlib
 from typing import Dict, Any, Optional, Tuple
 
 import httpx
-from fastapi import HTTPException, APIRouter
+from fastapi import HTTPException, APIRouter, Depends
 from pydantic import BaseModel
 import os
-from pydantic import BaseModel
-from typing import Optional
 
 
 router = APIRouter(prefix="/payments", tags=["payments"])
@@ -71,68 +79,112 @@ TIMEOUT = 30
 
 # Default request headers. We include x-api-key (primary) and Authorization Bearer for compatibility.
 DEFAULT_HEADERS = {
-    "x-api-key": LENCO_API_KEY,
-    "Authorization": f"Bearer {LENCO_API_KEY}",  # keep for compatibility with older examples; Lenco primarily uses x-api-key
     "Content-Type": "application/json",
 }
+if LENCO_API_KEY:
+    DEFAULT_HEADERS.update({
+        "x-api-key": LENCO_API_KEY,
+        "Authorization": f"Bearer {LENCO_API_KEY}",
+    })
 
 _client = httpx.AsyncClient(base_url=LENCO_BASE_URL, headers=DEFAULT_HEADERS, timeout=TIMEOUT)
 
 # Allowed providers
 ALLOWED_PROVIDERS = {"airtel", "mtn", "zamtel"}
 
-# ----------------------
-# Provider autodetection config
-# Add or edit prefixes as you discover carrier ranges for your region.
-# Format: prefix (string) -> provider (string)
-# These are for common Zambian mobile prefixes — adjust if you have accurate lists.
-# NOTE: Keep conservative and fall back to 'airtel' if unknown.
-# ----------------------
-_PROVIDER_PREFIX_MAP = {
-    # Airtel common prefixes (example)
+# Format passed to Lenco API (`260` -> 26097XXXXXXX, `local` -> 097XXXXXXX, `e164` -> +26097XXXXXXX)
+LENCO_PHONE_FORMAT = os.getenv("LENCO_PHONE_FORMAT", "260").lower()
+
+# Complete Zambian mobile money prefixes
+_ZM_PREFIX_TO_OPERATOR = {
     "097": "airtel",
-    #"095": "airtel",
-    #"078": "airtel",
-    # MTN common prefixes (example)
+    "077": "airtel",
     "096": "mtn",
-    #"088": "mtn",
-    # Zamtel common prefixes (example)
-    #"076": "zamtel",
+    "076": "mtn",
     "095": "zamtel",
+    "075": "zamtel",
 }
 
-def _detect_provider_from_msisdn(msisdn: str) -> str:
-    """
-    Try to detect provider from msisdn. Accepts local formats like:
-    - 0971234567
-    - 260971234567 (country code)
-    - +260971234567
-    Returns one of ALLOWED_PROVIDERS, defaults to 'airtel'.
-    """
-    if not msisdn:
-        return "airtel"
-    s = msisdn.strip()
-    # remove leading +
-    if s.startswith("+"):
-        s = s[1:]
-    # remove leading country code (common for Zambia = 260)
-    if s.startswith("260") and len(s) > 3:
-        # take the next 3 digits as prefix
-        s_local = s[3:]
-    else:
-        s_local = s
 
-    # take first 3 digits as prefix candidate
-    prefix = s_local[:3]
-    provider = _PROVIDER_PREFIX_MAP.get(prefix)
-    if provider and provider in ALLOWED_PROVIDERS:
-        return provider
-    # fallback: try first 2 digits
-    prefix2 = s_local[:2]
-    for k, v in _PROVIDER_PREFIX_MAP.items():
-        if k.startswith(prefix2) and v in ALLOWED_PROVIDERS:
-            return v
-    return "airtel"
+def _extract_zm_local9(msisdn: str) -> str:
+    """
+    Extract the 9-digit Zambian subscriber number from local, 260..., or +260... formats.
+    Raises ValueError if the phone number is not a valid 9-digit Zambian mobile number.
+    """
+    digits = re.sub(r"\D", "", str(msisdn or ""))
+    if digits.startswith("260") and len(digits) == 12:
+        local9 = digits[3:]
+    elif digits.startswith("0") and len(digits) == 10:
+        local9 = digits[1:]
+    elif len(digits) == 9:
+        local9 = digits
+    else:
+        raise ValueError("Invalid Zambian mobile number. Expected 09X/07X or +2609X/2607X format.")
+
+    if not local9 or local9[0] not in {"9", "7", "5"}:
+        raise ValueError("Invalid Zambian mobile number prefix.")
+    return local9
+
+
+def _detect_provider_from_msisdn(msisdn: str) -> Optional[str]:
+    """
+    Detect Zambian mobile money operator ('airtel', 'mtn', 'zamtel') from MSISDN.
+    Returns None if the number is invalid or the prefix is unrecognized.
+    """
+    try:
+        local9 = _extract_zm_local9(msisdn)
+    except ValueError:
+        return None
+    prefix3 = "0" + local9[:2]
+    return _ZM_PREFIX_TO_OPERATOR.get(prefix3)
+
+
+def _normalize_msisdn(msisdn: str) -> str:
+    """Normalize a Zambian phone number to +260XXXXXXXXX display format."""
+    if not msisdn:
+        return msisdn
+    try:
+        return f"+260{_extract_zm_local9(msisdn)}"
+    except ValueError:
+        s = msisdn.strip()
+        if s.startswith("+"):
+            return s
+        if s.startswith("260"):
+            return f"+{s}"
+        if s.startswith("0"):
+            return f"+260{s[1:]}"
+        return f"+260{s}"
+
+
+def _normalize_msisdn_for_lenco(msisdn: str) -> str:
+    """Normalize a Zambian phone number into the format expected by Lenco v2."""
+    local9 = _extract_zm_local9(msisdn)
+    if LENCO_PHONE_FORMAT == "local":
+        return f"0{local9}"
+    if LENCO_PHONE_FORMAT == "e164":
+        return f"+260{local9}"
+    return f"260{local9}"
+
+
+def _lenco_headers(idempotency_key: Optional[str] = None) -> Dict[str, str]:
+    headers = {"Content-Type": "application/json"}
+    if LENCO_API_KEY:
+        headers["x-api-key"] = LENCO_API_KEY
+        headers["Authorization"] = f"Bearer {LENCO_API_KEY}"
+    if idempotency_key:
+        headers["Idempotency-Key"] = idempotency_key
+    return headers
+
+
+def _classify_lenco_status(raw_status: Optional[str]) -> str:
+    """Normalize Lenco transaction statuses into SUCCESS, FAILED, or PENDING."""
+    state = str(raw_status or "").strip().upper()
+    if state in {"SUCCESSFUL", "COMPLETED", "SUCCESS", "PAID"}:
+        return "SUCCESS"
+    if state in {"FAILED", "DECLINED", "ERROR", "CANCELLED", "EXPIRED"}:
+        return "FAILED"
+    return "PENDING"
+
 
 # ----------------------
 # Utilities
@@ -153,32 +205,57 @@ def _safe_json(resp: httpx.Response) -> Any:
 # ----------------------
 def verify_lenco_signature(signature_header: Optional[str], payload_bytes: bytes) -> bool:
     """
-    Verify Lenco webhook signature using HMAC-SHA256.
-    - signature_header: raw header value; supports forms like:
-        "sha256=<hex>" or raw hex string
-    - payload_bytes: raw request body bytes
-    Returns True if signature matches.
+    Verify Lenco webhook signature.
+    Supports:
+      1. Lenco v2 standard: HMAC-SHA512(sha256(LENCO_API_KEY).hexdigest(), raw_body)
+      2. Explicit LENCO_WEBHOOK_SIGNATURE_KEY / WEBHOOK_SIGNING_SECRET (HMAC-SHA512 & HMAC-SHA256)
     """
     if not signature_header:
         logger.debug("[Lenco Signature] No signature header provided")
         return False
 
-    # try to interpret provided webhook key as hex; fallback to raw bytes
-    try:
-        secret = bytes.fromhex(LENCO_WEBHOOK_SIGNATURE_KEY)
-    except Exception:
-        secret = LENCO_WEBHOOK_SIGNATURE_KEY.encode("utf-8")
-
-    mac = hmac.new(secret, payload_bytes, hashlib.sha256).hexdigest()
     header = signature_header.strip()
-    if header.startswith("sha256="):
-        header_val = header.split("=", 1)[1]
+    if "=" in header and header.split("=", 1)[0].lower() in {"sha256", "sha512", "sha1"}:
+        header_val = header.split("=", 1)[1].strip()
     else:
         header_val = header
 
-    valid = hmac.compare_digest(mac, header_val)
+    candidates = []
+
+    # 1. Lenco API v2 documented signing method
+    if LENCO_API_KEY:
+        webhook_hash_key = hashlib.sha256(LENCO_API_KEY.encode("utf-8")).hexdigest()
+        candidates.append(
+            hmac.new(webhook_hash_key.encode("utf-8"), payload_bytes, hashlib.sha512).hexdigest()
+        )
+
+    # 2. Explicit webhook secret fallback (if configured in env)
+    for raw_secret in (
+        LENCO_WEBHOOK_SIGNATURE_KEY,
+        os.getenv("WEBHOOK_SIGNING_SECRET"),
+    ):
+        if not raw_secret:
+            continue
+        candidates.append(
+            hmac.new(raw_secret.encode("utf-8"), payload_bytes, hashlib.sha512).hexdigest()
+        )
+        candidates.append(
+            hmac.new(raw_secret.encode("utf-8"), payload_bytes, hashlib.sha256).hexdigest()
+        )
+        try:
+            hex_bytes = bytes.fromhex(raw_secret)
+            candidates.append(hmac.new(hex_bytes, payload_bytes, hashlib.sha256).hexdigest())
+        except Exception:
+            pass
+
+    if not candidates:
+        logger.warning("[Lenco Signature] No LENCO_API_KEY or webhook secret configured")
+        return False
+
+    header_lower = header_val.lower()
+    valid = any(hmac.compare_digest(c.lower(), header_lower) for c in candidates)
     if not valid:
-        logger.warning("[Lenco Signature] signature mismatch (computed=%s header=%s)", mac, header_val)
+        logger.warning("[Lenco Signature] signature mismatch")
     return valid
 
 # ----------------------
@@ -210,11 +287,17 @@ async def initialize_collection(
     if idempotency_key is None:
         idempotency_key = _idempotency_key("collection")
 
+    try:
+        lenco_phone = _normalize_msisdn_for_lenco(phone_number)
+    except ValueError:
+        lenco_phone = phone_number
+
     payload = {
         "operator": prov,
         "bearer": "merchant",   # default: merchant pays fees
-        "phone": phone_number,
+        "phone": lenco_phone,
         "amount": str(amount),
+        "currency": currency or "ZMW",
         "country": "zm",
         "reference": reference,
     }
@@ -225,11 +308,7 @@ async def initialize_collection(
 
     logger.info("[Lenco] initialize_collection reference=%s provider=%s amount=%s", reference, prov, amount)
 
-    headers = {
-        "Idempotency-Key": idempotency_key,
-        "x-api-key": LENCO_API_KEY,
-        "Content-Type": "application/json",
-    }
+    headers = _lenco_headers(idempotency_key)
     try:
         resp = await _client.post("/collections/mobile-money", json=payload, headers=headers)
     except httpx.RequestError as e:
@@ -243,12 +322,13 @@ async def initialize_collection(
 
     return body
 
+
 async def get_collection_status(collection_id: str) -> Dict[str, Any]:
     """
     GET /collections/{id}
     """
     logger.debug("[Lenco] get_collection_status id=%s", collection_id)
-    headers = {"x-api-key": LENCO_API_KEY, "Content-Type": "application/json"}
+    headers = _lenco_headers()
     try:
         resp = await _client.get(f"/collections/{collection_id}", headers=headers)
     except httpx.RequestError as e:
@@ -258,6 +338,26 @@ async def get_collection_status(collection_id: str) -> Dict[str, Any]:
     body = _safe_json(resp)
     if resp.status_code >= 400:
         logger.error("[Lenco] get_collection_status error %s %s", resp.status_code, body)
+        raise HTTPException(status_code=resp.status_code, detail=body)
+
+    return body
+
+
+async def get_collection_status_by_reference(reference: str) -> Dict[str, Any]:
+    """
+    GET /collections/status/{reference}
+    """
+    logger.debug("[Lenco] get_collection_status_by_reference ref=%s", reference)
+    headers = _lenco_headers()
+    try:
+        resp = await _client.get(f"/collections/status/{reference}", headers=headers)
+    except httpx.RequestError as e:
+        logger.exception("[Lenco] request error get_collection_status_by_reference")
+        raise HTTPException(status_code=503, detail=f"Lenco request error: {str(e)}")
+
+    body = _safe_json(resp)
+    if resp.status_code >= 400:
+        logger.error("[Lenco] get_collection_status_by_reference error %s %s", resp.status_code, body)
         raise HTTPException(status_code=resp.status_code, detail=body)
 
     return body
@@ -293,7 +393,7 @@ async def initialize_transfer(
         payload["narration"] = narration
 
     logger.info("[Lenco] initialize_transfer reference=%s provider=%s amount=%s", reference, prov, amount)
-    headers = {"Idempotency-Key": idempotency_key, "x-api-key": LENCO_API_KEY}
+    headers = _lenco_headers(idempotency_key)
     try:
         resp = await _client.post("/transfers", json=payload, headers=headers)
     except httpx.RequestError as e:
@@ -312,7 +412,7 @@ async def get_transfer_status(transfer_id: str) -> Dict[str, Any]:
     GET /transfers/{id}
     """
     logger.debug("[Lenco] get_transfer_status id=%s", transfer_id)
-    headers = {"x-api-key": LENCO_API_KEY}
+    headers = _lenco_headers()
     try:
         resp = await _client.get(f"/transfers/{transfer_id}", headers=headers)
     except httpx.RequestError as e:
@@ -473,8 +573,9 @@ async def initialize_mobile_money_collection(
     Expects full payload dict with:
       - operator: airtel, mtn, zamtel
       - bearer: who bears the cost ('merchant' or 'customer')
-      - phone: MSISDN in +260 format
+      - phone: MSISDN in Lenco format (default 260XXXXXXXXX)
       - amount: numeric value
+      - currency: e.g. 'ZMW'
       - country: e.g. 'zm'
       - reference: unique external reference
     """
@@ -483,11 +584,7 @@ async def initialize_mobile_money_collection(
 
     logger.info(f"[Lenco] initialize_mobile_money_collection payload={json.dumps(payload)}")
 
-    headers = {
-        "Idempotency-Key": idempotency_key,
-        "x-api-key": LENCO_API_KEY,
-        "Content-Type": "application/json",
-    }
+    headers = _lenco_headers(idempotency_key)
 
     try:
         resp = await _client.post("/collections/mobile-money", json=payload, headers=headers)
@@ -506,12 +603,8 @@ async def initialize_mobile_money_collection(
 
 
 # ----------------------
-# FastAPI Router for manual testing
+# FastAPI Router
 # ----------------------
-
-
-# This one is no longer needed since /collect was removed,
-# but if you want to keep it for reference/testing you can.
 class CollectRequest(BaseModel):
     student_id: str
     university: str
@@ -521,42 +614,30 @@ class CollectRequest(BaseModel):
     poll_timeout_seconds: Optional[int] = 30
     poll_interval_seconds: Optional[float] = 2.0
 
+
 class PayoutRequest(BaseModel):
     university: str
     union_id: str
     student_id: str
     msisdn: str
-    referral_code: str   # ✅ new field for atomic logging
+    referral_code: str
     amount: float = 20.0
     provider: Optional[str] = None
     poll_timeout_seconds: Optional[int] = 30
     poll_interval_seconds: Optional[float] = 2.0
 
+
 class MobileMoneyRequest(BaseModel):
     student_id: str
-    university: str      # ✅ new field so logging uses correct Firestore path
-    operator: str
+    university: str
+    operator: Optional[str] = "auto"
     bearer: Optional[str] = "merchant"
     phone: str
-    amount: float = 75
+    amount: Optional[float] = None  # Ignored: authoritative price is computed server-side (K15 intro -> K30 renewal)
     country: str = "zm"
-    poll_timeout_seconds: Optional[int] = 30
-    poll_interval_seconds: Optional[float] = 2.0
+    poll_timeout_seconds: Optional[int] = 45
+    poll_interval_seconds: Optional[float] = 3.0
 
-
-
-# Utility: normalize phone numbers to +260 format
-def _normalize_msisdn(msisdn: str) -> str:
-    if not msisdn:
-        return msisdn
-    s = msisdn.strip()
-    if s.startswith("+"):
-        return s
-    if s.startswith("260"):
-        return f"+{s}"
-    if s.startswith("0"):
-        return f"+260{s[1:]}"
-    return f"+260{s}"
 
 # ----------------------
 # Payout endpoint
@@ -572,18 +653,21 @@ async def route_payout(req: PayoutRequest):
       4. Log payout + referral usage + notification atomically in Firestore
     """
     try:
-        normalized_msisdn = _normalize_msisdn(req.msisdn)
+        lenco_phone = _normalize_msisdn_for_lenco(req.msisdn)
+        prov = req.provider.lower() if req.provider else (_detect_provider_from_msisdn(req.msisdn) or "airtel")
+        if prov not in ALLOWED_PROVIDERS:
+            raise HTTPException(status_code=400, detail=f"Unsupported provider '{prov}'")
 
         # Step 1: create recipient
         recipient_payload = {
-            "operator": req.provider.lower() if req.provider else _detect_provider_from_msisdn(normalized_msisdn),
-            "phone": normalized_msisdn,
+            "operator": prov,
+            "phone": lenco_phone,
             "country": "zm"
         }
         recipient_resp = await _client.post(
             "/transfer-recipients/mobile-money",
             json=recipient_payload,
-            headers={"x-api-key": LENCO_API_KEY, "Content-Type": "application/json"}
+            headers=_lenco_headers()
         )
         recipient_body = _safe_json(recipient_resp)
         if recipient_resp.status_code >= 400:
@@ -605,7 +689,7 @@ async def route_payout(req: PayoutRequest):
         transfer_resp = await _client.post(
             "/transfers",
             json=transfer_payload,
-            headers={"x-api-key": LENCO_API_KEY, "Content-Type": "application/json"}
+            headers=_lenco_headers()
         )
         transfer_body = _safe_json(transfer_resp)
         if transfer_resp.status_code >= 400:
@@ -634,17 +718,15 @@ async def route_payout(req: PayoutRequest):
             elapsed += poll_interval_seconds
 
         # Step 4: atomic Firestore logging
-        from payment.firestore_adapter import log_payout_atomic
         payout_data = {
             "reference": reference,
             "initializeResponse": transfer_body,
             "finalStatus": final_status
         }
-        # Note: make sure your PayoutRequest model includes referral_code
         log_payout_atomic(
             req.university,
             req.union_id,
-            req.referral_code,   # ✅ pass actual referral code, not union_id
+            req.referral_code,
             req.student_id,
             transfer_id,
             final_status.get("status", "PENDING"),
@@ -657,202 +739,357 @@ async def route_payout(req: PayoutRequest):
             "data": result
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"[Payout] Error: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Payout failed: {str(e)}")
 
 
+def _assert_student_payment_access(current_user: dict, student_id: str, university: str) -> None:
+    if current_user.get("role") == "admin":
+        return
+    if current_user.get("user_id") != student_id or current_user.get("university") != university:
+        raise HTTPException(status_code=403, detail="Not authorized for this student account")
+
+
+def _extract_failure_reason(st: Any) -> Optional[str]:
+    if not isinstance(st, dict):
+        return None
+    return st.get("reasonForFailure") or st.get("failureReason") or st.get("message")
+
+
 # ----------------------
-# Mobile money collection endpoint (only one kept)
+# Subscription quote endpoint (K15 intro vs K30 renewal)
+# ----------------------
+@router.get("/subscription/{university}/{student_id}")
+async def get_student_subscription(
+    university: str,
+    student_id: str,
+    current_user: dict = Depends(get_student_or_admin),
+):
+    """Return active subscription state, K15/K30 pricing quote, supported networks, and any pending payment."""
+    _assert_student_payment_access(current_user, student_id, university)
+    from CUZ.payment.payment_orchestrator import get_subscription_quote
+
+    quote = get_subscription_quote(student_id, university)
+    pending = get_latest_pending_payment_for_student(student_id, university)
+    return {
+        **quote,
+        "supported_operators": ["airtel", "mtn", "zamtel"],
+        "pending_payment": pending,
+    }
+
+
+# ----------------------
+# Mobile money collection endpoint (Airtel, MTN, Zamtel + self-serve unlock)
 # ----------------------
 @router.post("/collect/mobile-money")
-async def route_mobile_money(req: MobileMoneyRequest):
+async def route_mobile_money(
+    req: MobileMoneyRequest,
+    current_user: dict = Depends(get_student_or_admin),
+):
     """
-    Mobile money collection endpoint.
-
-    Flow:
-    1. Initialize collection
-    2. Wait 30 seconds
-    3. Check status
-    4. If pending -> wait another 30 seconds
-    5. Final check
-    6. If still pending -> return NO RESPONSE
+    Initiate a Zambian Mobile Money collection (Airtel, MTN, or Zamtel),
+    price authoritatively at K15 (first month) or K30 (renewal),
+    poll for confirmation, and atomically unlock 30 days of Premium on success.
     """
+    _assert_student_payment_access(current_user, req.student_id, req.university)
+    from CUZ.payment.payment_orchestrator import SUBSCRIPTION_DAYS, get_subscription_quote
 
     try:
+        try:
+            lenco_phone = _normalize_msisdn_for_lenco(req.phone)
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
 
-        normalized_phone = _normalize_msisdn(req.phone)
+        requested_op = (req.operator or "auto").strip().lower()
+        if requested_op in {"", "auto"}:
+            operator = _detect_provider_from_msisdn(req.phone)
+            if not operator:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Could not detect mobile money network. Please select Airtel, MTN, or Zamtel.",
+                )
+        else:
+            if requested_op not in ALLOWED_PROVIDERS:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Unsupported operator '{requested_op}'. Choose airtel, mtn, or zamtel.",
+                )
+            operator = requested_op
+
+        quote = get_subscription_quote(req.student_id, req.university)
+        charged_amount = float(quote["amount"])
+        tier = quote["tier"]
 
         reference = f"mobile-{uuid.uuid4().hex[:12]}"
-
         payload = {
-            "operator": req.operator.lower(),
-            "bearer": req.bearer.lower(),
-            "phone": normalized_phone,
-            "amount": req.amount,
-            "country": req.country.lower(),
-            "reference": reference
+            "operator": operator,
+            "bearer": (req.bearer or "merchant").lower(),
+            "phone": lenco_phone,
+            "amount": charged_amount,
+            "currency": "ZMW",
+            "country": (req.country or "zm").lower(),
+            "reference": reference,
+            "metadata": {
+                "student_id": req.student_id,
+                "university": req.university,
+                "tier": tier,
+                "reference": reference,
+            },
         }
 
-        # --------------------------
-        # STEP 1: initialize payment
-        # --------------------------
         init = await initialize_mobile_money_collection(payload)
-
-        lenco_id = init.get("id") or init.get("data", {}).get("id")
+        init_data = init.get("data") if isinstance(init, dict) and isinstance(init.get("data"), dict) else (init if isinstance(init, dict) else {})
+        lenco_id = init_data.get("id") or (init.get("id") if isinstance(init, dict) else None)
 
         if not lenco_id:
-            raise HTTPException(status_code=500, detail="Lenco did not return transaction id")
+            raise HTTPException(status_code=502, detail="Lenco did not return transaction id")
 
-        logger.info(f"[MobileMoney] Initialized collection id={lenco_id}")
-
-        final_status = None
-
-        # --------------------------
-        # STEP 2: FIRST WAIT
-        # --------------------------
-        await asyncio.sleep(30)
-
-        status_resp = await get_collection_status(lenco_id)
-        st = status_resp.get("data", {})
-
-        state = (st.get("status") or "").upper()
-
-        logger.info(f"[MobileMoney] First status check: {state}")
-
-        # --------------------------
-        # SUCCESS / FAILED HANDLING
-        # --------------------------
-        if state in {"SUCCESSFUL", "COMPLETED", "SUCCESS", "PAID"}:
-            final_status = "SUCCESS"
-
-        elif state in {"FAILED", "DECLINED", "ERROR"}:
-            final_status = "FAILED"
-
-        else:
-
-            # --------------------------
-            # STEP 3: SECOND WAIT
-            # --------------------------
-            await asyncio.sleep(30)
-
-            status_resp = await get_collection_status(lenco_id)
-            st = status_resp.get("data", {})
-
-            state = (st.get("status") or "").upper()
-
-            logger.info(f"[MobileMoney] Second status check: {state}")
-
-            if state in {"SUCCESSFUL", "COMPLETED", "SUCCESS", "PAID"}:
-                final_status = "SUCCESS"
-
-            elif state in {"FAILED", "DECLINED", "ERROR"}:
-                final_status = "FAILED"
-
-            else:
-                final_status = "NO_RESPONSE"
-
-        # --------------------------
-        # STEP 4: Firestore logging
-        # --------------------------
-        log_collection_atomic(
-            req.student_id,
-            req.university,
+        logger.info(
+            "[MobileMoney] Initialized collection ref=%s lenco_id=%s operator=%s amount=%s tier=%s",
+            reference,
             lenco_id,
-            req.amount,
-            final_status,
-            payload["operator"],
-            reference
+            operator,
+            charged_amount,
+            tier,
         )
 
-        # --------------------------
-        # STEP 5: Send Notification
-        # --------------------------
-        try:
+        create_pending_payment(
+            reference=reference,
+            lenco_id=lenco_id,
+            student_id=req.student_id,
+            university=req.university,
+            amount=charged_amount,
+            tier=tier,
+            operator=operator,
+            phone=lenco_phone,
+            duration_days=SUBSCRIPTION_DAYS,
+        )
 
-            notification_url = f"https://your-api-domain.com/notification/{req.university}/payment/status"
+        # Check immediate init status first (sandbox or instant completion)
+        st: Dict[str, Any] = init_data
+        norm_state = _classify_lenco_status(
+            st.get("status") or st.get("state") or st.get("payment_status")
+        )
 
-            notification_payload = {
-                "student_id": req.student_id,
-                "amount": req.amount,
-                "status": final_status,
-                "operator": payload["operator"],
-                "reference": reference
-            }
+        raw_wait = 45 if req.poll_timeout_seconds is None else req.poll_timeout_seconds
+        raw_interval = 3.0 if req.poll_interval_seconds is None else req.poll_interval_seconds
+        max_wait = min(max(int(raw_wait), 0), 60)
+        interval = min(max(float(raw_interval), 2.0), 5.0)
+        elapsed = 0.0
 
-            async with httpx.AsyncClient(timeout=10) as client:
-                await client.post(notification_url, json=notification_payload)
+        while norm_state == "PENDING" and elapsed < max_wait:
+            await asyncio.sleep(interval)
+            elapsed += interval
+            try:
+                status_resp = await get_collection_status(lenco_id)
+                st = (
+                    status_resp.get("data")
+                    if isinstance(status_resp, dict) and isinstance(status_resp.get("data"), dict)
+                    else (status_resp if isinstance(status_resp, dict) else {})
+                )
+                norm_state = _classify_lenco_status(
+                    st.get("status") or st.get("state") or st.get("payment_status")
+                )
+                logger.info("[MobileMoney] Poll ref=%s elapsed=%.1fs state=%s", reference, elapsed, norm_state)
+            except Exception as poll_err:
+                logger.warning("[MobileMoney] Poll warning ref=%s: %s", reference, poll_err)
 
-        except Exception as notify_error:
-            logger.warning(f"[MobileMoney] Notification failed: {notify_error}")
-
-        # --------------------------
-        # STEP 6: Frontend response
-        # --------------------------
-
-        if final_status == "SUCCESS":
+        if norm_state == "SUCCESS":
+            unlock_res = finalize_payment_and_unlock_atomic(
+                reference=reference,
+                status="SUCCESS",
+                lenco_id=lenco_id,
+                raw_payload=st,
+                fallback_student_id=req.student_id,
+                fallback_university=req.university,
+                fallback_amount=charged_amount,
+                fallback_operator=operator,
+                duration_days=SUBSCRIPTION_DAYS,
+            )
             return {
                 "status": True,
-                "message": "Payment successful",
+                "payment_status": "SUCCESS",
+                "unlocked": bool(unlock_res.get("unlocked")),
+                "message": "Payment successful! Your KLENO Premium access is now active.",
                 "data": {
                     "reference": reference,
-                    "lenco_id": lenco_id
-                }
+                    "lenco_id": lenco_id,
+                    "amount": charged_amount,
+                    "tier": tier,
+                    "operator": operator,
+                    "premium_expires_at": unlock_res.get("premium_expires_at"),
+                },
             }
 
-        elif final_status == "FAILED":
+        if norm_state == "FAILED":
+            finalize_payment_and_unlock_atomic(
+                reference=reference,
+                status="FAILED",
+                lenco_id=lenco_id,
+                raw_payload=st,
+                fallback_student_id=req.student_id,
+                fallback_university=req.university,
+                fallback_amount=charged_amount,
+                fallback_operator=operator,
+                duration_days=SUBSCRIPTION_DAYS,
+            )
+            reason = _extract_failure_reason(st)
             return {
                 "status": False,
-                "message": "Payment failed",
+                "payment_status": "FAILED",
+                "unlocked": False,
+                "message": f"Payment failed: {reason}" if reason else "Payment failed or was declined.",
                 "data": {
                     "reference": reference,
-                    "lenco_id": lenco_id
-                }
+                    "lenco_id": lenco_id,
+                    "amount": charged_amount,
+                    "tier": tier,
+                    "operator": operator,
+                },
             }
 
-        else:
-            return {
-                "status": False,
-                "message": "Payment failed: no user response",
-                "data": {
-                    "reference": reference,
-                    "lenco_id": lenco_id
-                }
-            }
+        # Still pending after poll window: keep PAYMENTS/{reference} PENDING so webhook or /payments/status unlocks it
+        return {
+            "status": False,
+            "payment_status": "PENDING",
+            "unlocked": False,
+            "message": "Payment request sent. Approve the prompt on your phone — your access will unlock automatically once confirmed.",
+            "data": {
+                "reference": reference,
+                "lenco_id": lenco_id,
+                "amount": charged_amount,
+                "tier": tier,
+                "operator": operator,
+            },
+        }
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"[MobileMoney] Error: {str(e)}")
-
         raise HTTPException(
             status_code=500,
             detail=f"Mobile money collection failed: {str(e)}"
         )
 
 
-# Reuse db from core.firebase or firestore_adapter
-# db = firestore.Client(...)
+# ----------------------
+# Self-serve status check & reconcile endpoint
+# ----------------------
+@router.get("/status/{reference}")
+async def check_and_reconcile_payment_status(
+    reference: str,
+    current_user: dict = Depends(get_student_or_admin),
+):
+    """
+    Query Lenco for a pending payment and automatically unlock Premium if confirmed.
+    Enables zero-manual-support recovery when a user approves late or closes the app mid-poll.
+    """
+    record = find_payment_record(reference=reference)
+    if not record:
+        raise HTTPException(status_code=404, detail="Payment record not found")
 
-def get_student_record(student_id: str, university: str) -> dict:
-    """
-    Fetch student record from Firestore under /USERS/{university}/students/{student_id}.
-    Returns dict with defaults if not found.
-    """
-    logger.debug(f"Looking up student_id={student_id} in university={university}")
-    doc_ref = db.collection("USERS").document(university).collection("students").document(student_id)
-    doc = doc_ref.get()
-    if doc.exists:
-        data = doc.to_dict()
-        logger.debug(f"Document found: {data}")
-        return data
-    else:
-        logger.warning(f"No document found at USERS/{university}/students/{student_id}")
+    student_id = record.get("student_id")
+    university = record.get("university")
+    _assert_student_payment_access(current_user, student_id, university)
+
+    if record.get("unlocked") is True and str(record.get("status", "")).upper() == "SUCCESS":
         return {
-            "phone_number": None,
-            "msisdn": None,
-            "payments": [],
-            "used_referral_codes": [],
-            "premium": False,
+            "status": True,
+            "payment_status": "SUCCESS",
+            "unlocked": True,
+            "message": "Your KLENO Premium access is already active.",
+            "data": {
+                "reference": reference,
+                "lenco_id": record.get("lenco_id"),
+                "amount": record.get("amount"),
+                "tier": record.get("tier"),
+                "operator": record.get("operator"),
+                "premium_expires_at": record.get("granted_expires_at"),
+            },
         }
+
+    lenco_id = record.get("lenco_id")
+    status_resp = None
+    if lenco_id:
+        try:
+            status_resp = await get_collection_status(lenco_id)
+        except HTTPException:
+            status_resp = None
+    if status_resp is None:
+        status_resp = await get_collection_status_by_reference(reference)
+
+    st = (
+        status_resp.get("data")
+        if isinstance(status_resp, dict) and isinstance(status_resp.get("data"), dict)
+        else (status_resp if isinstance(status_resp, dict) else {})
+    )
+    norm_state = _classify_lenco_status(
+        st.get("status") or st.get("state") or st.get("payment_status")
+    )
+
+    if norm_state == "SUCCESS":
+        unlock_res = finalize_payment_and_unlock_atomic(
+            reference=reference,
+            status="SUCCESS",
+            lenco_id=lenco_id or st.get("id"),
+            raw_payload=st,
+            duration_days=int(record.get("duration_days") or 30),
+        )
+        return {
+            "status": True,
+            "payment_status": "SUCCESS",
+            "unlocked": bool(unlock_res.get("unlocked")),
+            "message": "Payment confirmed! Your KLENO Premium access is now active.",
+            "data": {
+                "reference": reference,
+                "lenco_id": unlock_res.get("lenco_id"),
+                "amount": unlock_res.get("amount"),
+                "tier": unlock_res.get("tier"),
+                "operator": record.get("operator"),
+                "premium_expires_at": unlock_res.get("premium_expires_at"),
+            },
+        }
+
+    if norm_state == "FAILED":
+        finalize_payment_and_unlock_atomic(
+            reference=reference,
+            status="FAILED",
+            lenco_id=lenco_id or st.get("id"),
+            raw_payload=st,
+        )
+        reason = _extract_failure_reason(st)
+        return {
+            "status": False,
+            "payment_status": "FAILED",
+            "unlocked": False,
+            "message": f"Payment failed: {reason}" if reason else "Payment failed or was declined.",
+            "data": {
+                "reference": reference,
+                "lenco_id": lenco_id or st.get("id"),
+                "amount": record.get("amount"),
+                "tier": record.get("tier"),
+                "operator": record.get("operator"),
+            },
+        }
+
+    return {
+        "status": False,
+        "payment_status": "PENDING",
+        "unlocked": False,
+        "message": "Payment is still pending confirmation. Please approve the mobile money prompt and check again.",
+        "data": {
+            "reference": reference,
+            "lenco_id": lenco_id,
+            "amount": record.get("amount"),
+            "tier": record.get("tier"),
+            "operator": record.get("operator"),
+        },
+    }
+
 
 @router.get("/{student_id}/phone")
 async def get_student_phone(student_id: str, university: str):
@@ -868,16 +1105,14 @@ async def get_student_phone(student_id: str, university: str):
         logger.error(f"Phone number not found for id={student_id}, university={university}")
         raise HTTPException(status_code=404, detail="Phone number not found")
 
-    # Normalize to +260 format
     normalized_phone = _normalize_msisdn(phone)
 
-    # Build response with audit fields
     response = {
         "phone_number": normalized_phone,
         "source": "stored",
         "student_id": student_id,
         "university": university,
-        "timestamp": datetime.utcnow().isoformat(),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
     logger.info(f"Returning phone_number={normalized_phone} for student_id={student_id}, university={university}")

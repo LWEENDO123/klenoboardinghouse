@@ -4,8 +4,8 @@ starlette==0.40.0
 uvicorn==0.32.0
 
 # Pydantic v2 (new standard)
-pydantic==2.9.2
-pydantic-core==2.23.4
+pydantic>=2.9.2,<3
+# pydantic-core is resolved by the installed Pydantic version.
 typing-extensions>=4.12.2
 
 # Security & Authentication

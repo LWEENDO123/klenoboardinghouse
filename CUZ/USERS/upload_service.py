@@ -7,8 +7,10 @@ from core.firebase import db  # Firestore client
 
 router = APIRouter(prefix="/upload", tags=["upload"])
 
-RAILWAY_BUCKET_PATH = "/railway/storage/bucket"  # adjust to your Railway mount path
-RAILWAY_PUBLIC_URL = "https://your-railway-app-url/bucket"  # base URL for serving files
+# Railway paths remain available through environment variables. Local hosting
+# stores uploads beside the backend and serves them through FastAPI media routes.
+RAILWAY_BUCKET_PATH = os.getenv("RAILWAY_BUCKET_PATH", os.path.join(os.getcwd(), "local_storage", "uploads"))
+RAILWAY_PUBLIC_URL = os.getenv("RAILWAY_PUBLIC_URL", "http://127.0.0.1:8000/media")
 
 @router.post("/event_image")
 async def upload_event_image(university: str, student_id: str, event_id: str, file: UploadFile = File(...)):
@@ -24,7 +26,8 @@ async def upload_event_image(university: str, student_id: str, event_id: str, fi
         timestamp = datetime.utcnow().strftime("%Y%m%d%H%M%S")
         filename = f"{student_id}_{event_id}_{timestamp}_{file.filename}"
 
-        # Save to Railway bucket (local mount path)
+        os.makedirs(RAILWAY_BUCKET_PATH, exist_ok=True)
+        # Save to Railway bucket or the local filesystem fallback.
         file_path = os.path.join(RAILWAY_BUCKET_PATH, filename)
         async with aiofiles.open(file_path, "wb") as out_file:
             content = await file.read()

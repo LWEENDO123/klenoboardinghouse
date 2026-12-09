@@ -9,11 +9,79 @@ from CUZ.core.firebase import db   # adjust import path if needed
 # Define clusters of universities that share the same region.
 # This can later be loaded dynamically from Firestore if needed.
 CLUSTERS = {
-    "UNZA": ["UNZA", "CHRESO", "UNILUS"],
-    "CHRESO": ["UNZA", "CHRESO", "UNILUS"],
-    "UNILUS": ["UNZA", "CHRESO", "UNILUS"],
+    "UNZAM": ["UNZAM", "CHRESO", "UNILUS"],
+    "UNZA": ["UNZAM", "CHRESO", "UNILUS"],
+    "CHRESO": ["UNZAM", "CHRESO", "UNILUS"],
+    "UNILUS": ["UNZAM", "CHRESO", "UNILUS"],
     "CUZ": ["CUZ"],  # standalone
 }
+
+UNIVERSITY_ALIASES = {
+    "CUZ": ["CUZ", "CUZM", "CUZMED"],
+    "CUZM": ["CUZM", "CUZ", "CUZMED"],
+    "CUZMED": ["CUZMED", "CUZM", "CUZ"],
+    "UNZAM": ["UNZAM", "UNZM", "UNZA"],
+    "UNZA": ["UNZAM", "UNZM", "UNZA"],
+    "UNZM": ["UNZM", "UNZAM", "UNZA"],
+    "UNILUS": ["UNILUS", "UNILUSM"],
+    "UNILUSM": ["UNILUSM", "UNILUS"],
+    "CHRESO": ["CHRESO"],
+    "CBU": ["CBU"],
+}
+
+CANONICAL_UNIVERSITY = {
+    "CUZ": "CUZ",
+    "CUZM": "CUZ",
+    "CUZMED": "CUZ",
+    "UNZAM": "UNZAM",
+    "UNZA": "UNZAM",
+    "UNZM": "UNZAM",
+    "UNILUS": "UNILUS",
+    "UNILUSM": "UNILUS",
+    "CHRESO": "CHRESO",
+    "CBU": "CBU",
+}
+
+
+def canonical_university(code: str) -> str:
+    """Normalize a stored university variant to the student-facing campus code."""
+    clean = str(code or "").strip().upper()
+    return CANONICAL_UNIVERSITY.get(clean, clean)
+
+
+def resolve_notification_universities(universities, expand_cluster: bool = True) -> list[str]:
+    """Resolve raw university codes into deduplicated canonical target campuses (optionally cluster-expanded)."""
+    if isinstance(universities, str):
+        raw_list = [universities]
+    else:
+        raw_list = list(universities or [])
+
+    resolved: list[str] = []
+    for raw in raw_list:
+        canon = canonical_university(raw)
+        if not canon:
+            continue
+        targets = CLUSTERS.get(canon, [canon]) if expand_cluster else [canon]
+        for t in targets:
+            ct = canonical_university(t)
+            if ct and ct not in resolved:
+                resolved.append(ct)
+    return resolved
+
+
+def expand_university_aliases(values) -> list[str]:
+    """Expand campus codes to known Firestore variants while preserving order (max 10)."""
+    seen: list[str] = []
+    for raw in values or []:
+        code = str(raw or "").strip().upper()
+        if not code:
+            continue
+        for candidate in UNIVERSITY_ALIASES.get(code, [code]):
+            if candidate not in seen:
+                seen.append(candidate)
+                if len(seen) >= 10:
+                    return seen
+    return seen
 
 # ==============================
 # Security Settings

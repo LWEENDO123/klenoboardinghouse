@@ -13,12 +13,12 @@ from CUZ.USERS.models import (
     BoardingHouseNavigation,
 )
 from CUZ.core.security import get_student_or_admin, get_premium_student_or_admin
-from CUZ.routers.region_router import recalculate_origin
+from CUZ.routers.region_router import build_yango_link_bundle, recalculate_origin
 
 
 # 🔗 Regional anchor recalculation
 # Ensure routers is a proper package (routers/__init__.py present) and main.py registers it.
-from CUZ.routers.region_router import recalculate_origin
+from CUZ.routers.region_router import build_yango_link_bundle, recalculate_origin
 
 
 router = APIRouter(prefix="/fine_me", tags=["ProxyLocation"])
@@ -48,19 +48,18 @@ def build_google_link(origin_lat: float, origin_lon: float, dest_lat: float, des
 
 
 def build_yango_links(origin_lat: float, origin_lon: float, dest_lat: float, dest_lon: float) -> Dict[str, str]:
+    links = build_yango_link_bundle(
+        end_lat=dest_lat,
+        end_lon=dest_lon,
+        start_lat=origin_lat,
+        start_lon=origin_lon,
+        ref="proxy_location_app",
+    )
     return {
-        "yango_browser": (
-            f"https://yango.com/en_int/order/"
-            f"?gfrom={origin_lat},{origin_lon}"
-            f"&gto={dest_lat},{dest_lon}"
-            f"&tariff=econom&lang=en"
-        ),
-        "yango_deep": (
-            f"yango://route?"
-            f"start-lat={origin_lat}&start-lon={origin_lon}"
-            f"&end-lat={dest_lat}&end-lon={dest_lon}"
-            f"&ref=proxy_location_app"
-        ),
+        "yango_app": links["app_link"],
+        "yango_lite": links["lite_link"],
+        "yango_browser": links["app_link"],
+        "yango_deep": links["deep_link"],
     }
 
 

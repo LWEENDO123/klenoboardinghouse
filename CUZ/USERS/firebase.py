@@ -1,4 +1,5 @@
 import random
+import re
 import string
 import logging
 from fastapi import HTTPException
@@ -238,6 +239,46 @@ async def clear_reset_code(email: str):
   
 
 
+def normalize_phone_key(raw: str | None) -> str:
+    """Normalize local/international phone numbers to a comparable 9-digit suffix (or full digits if shorter)."""
+    digits = re.sub(r"\D+", "", str(raw or ""))
+    if len(digits) < 7:
+        return ""
+    return digits[-9:] if len(digits) >= 9 else digits
+
+
+def link_boardinghouses_by_phone(landlord_id: str, phone_number: str) -> list[dict]:
+    """
+    Match existing BOARDINGHOUSES documents whose phone_number matches `phone_number`
+    and update their `landlord_id` globally and across all HOME/{univ}/BOARDHOUSE copies.
+    """
+    target_key = normalize_phone_key(phone_number)
+    if not target_key or not landlord_id:
+        return []
+
+    linked: list[dict] = []
+    for doc in db.collection("BOARDINGHOUSES").stream():
+        data = doc.to_dict() or {}
+        if normalize_phone_key(data.get("phone_number")) != target_key:
+            continue
+
+        bh_id = doc.id
+        doc.reference.set({"landlord_id": landlord_id}, merge=True)
+        for univ in (data.get("universities") or []):
+            if not univ:
+                continue
+            db.collection("HOME").document(univ).collection("BOARDHOUSE").document(bh_id).set(
+                {"landlord_id": landlord_id},
+                merge=True,
+            )
+        linked.append({
+            "id": bh_id,
+            "name": data.get("name") or data.get("name_boardinghouse") or "Unnamed",
+            "location": data.get("location") or "",
+        })
+    return linked
+
+
 # ---------------------------
 # LANDLORDS
 # ---------------------------
@@ -254,6 +295,8 @@ async def save_landlord_to_firebase(landlord_data: dict):
         landlord_id = generate_user_id(landlord_data["first_name"], landlord_data["last_name"])
         landlord_data["user_id"] = landlord_id
         landlord_data["role"] = "landlord"
+        landlord_data["university"] = landlord_data.get("university") or "ALL"
+        landlord_data["boarding_house"] = landlord_data.get("boarding_house") or ""
 
         landlords_ref.document(landlord_id).set(landlord_data)
         logger.info("save_landlord_to_firebase: wrote landlord %s to LANDLORDS/%s", landlord_data["email"], landlord_id)

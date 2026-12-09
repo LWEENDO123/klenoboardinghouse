@@ -57,6 +57,7 @@ class BoardingHouseCreate(BaseModel):
     conditions: Optional[str] = Field(default=None)
     amenities: List[str] = Field(default_factory=list)
     location: Optional[str] = None
+    region: Optional[str] = None
     GPS_coordinates: Optional[List[float]] = None
     yango_coordinates: Optional[List[float]] = None
     phone_number: Optional[str] = Field(default=None)
@@ -115,6 +116,10 @@ class BoardingHouseSummary(BaseModel):
     GPS_coordinates: Optional[List[float]] = None
     yango_coordinates: Optional[List[float]] = None
     voice_notes: List[str] = Field(default_factory=list)
+    commute: Optional[Dict[str, Any]] = None
+    walk_minutes: Optional[int] = None
+    distance_m: Optional[int] = None
+    campus: Optional[str] = None
 
     class Config:
         extra = "forbid"
@@ -132,6 +137,15 @@ class BoardingHouseHomepage(BaseModel):
     rating: Optional[float] = None
     type: Optional[str] = None
     teaser_video: Optional[str] = None
+    price: Optional[str] = None
+    room_type: Optional[str] = None
+    room_types: List[str] = Field(default_factory=list)
+    available_room_types: List[str] = Field(default_factory=list)
+    amenities: List[str] = Field(default_factory=list)
+    commute: Optional[Dict[str, Any]] = None
+    walk_minutes: Optional[int] = None
+    distance_m: Optional[int] = None
+    campus: Optional[str] = None
 
     class Config:
         extra = "forbid"
@@ -143,8 +157,9 @@ class BoardingHouseHomepage(BaseModel):
 class BoardingHouse(BaseModel):
     name: str
     location: str
-    universities: List[str]
-    landlord_id: str
+    region: Optional[str] = None
+    universities: Optional[List[str]] = None
+    landlord_id: Optional[str] = None
 
     phone_number: Optional[str] = None
 
@@ -202,6 +217,7 @@ class BoardingHouse(BaseModel):
     space_description: Optional[str] = None
 
     public_T: Optional[Dict[str, Any]] = None
+    commute: Optional[Dict[str, Any]] = None
     created_at: datetime = Field(default_factory=datetime.utcnow)
 
     class Config:

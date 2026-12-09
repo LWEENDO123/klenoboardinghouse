@@ -5,21 +5,24 @@ Orchestration layer for payments and payouts.
 - Consolidated, robust polling and consistent schemas.
 """
 
+import math
 import uuid
 import asyncio
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from dateutil.relativedelta import relativedelta
 from typing import Optional, Dict, Any
 
 # Firestore adapter (atomic wrappers + helpers)
 from CUZ.payment.firestore_adapter import (
+    db,
     get_student_record,
     save_student_record,
     log_gateway_error,
     log_payout_atomic,
     append_payment_idempotent,
 )
+from CUZ.core.security import is_student_premium_active
 
 from CUZ.payment.lenco_gateway import (
     initialize_transfer,
@@ -38,13 +41,60 @@ if not logger.handlers:
 logger.setLevel(logging.INFO)
 
 # ------------------------------
-# Business rules
+# Business rules (K15 first month -> K30 monthly renewal)
 # ------------------------------
-FULL_PRICE = 5
-PROMO_PRICE = 5
+INTRO_PRICE = 15.0
+RENEWAL_PRICE = 30.0
+SUBSCRIPTION_DAYS = 30
+
+# Backward-compatible aliases
+FULL_PRICE = RENEWAL_PRICE
+PROMO_PRICE = INTRO_PRICE
 PROMO_DISCOUNT_USES = 2
 PROMO_WINDOW_MONTHS = 4
 REFERRAL_PAYOUT_AMOUNT = 5
+
+
+def get_subscription_quote(
+    student_id: str,
+    university: str,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """
+    Compute the student's current subscription status and authoritative price:
+      - First-time / intro not yet used -> ZMW 15
+      - Renewal (intro already used)    -> ZMW 30
+    """
+    current_time = now or datetime.now(timezone.utc)
+    if current_time.tzinfo is None:
+        current_time = current_time.replace(tzinfo=timezone.utc)
+
+    student = get_student_record(student_id, university) or {}
+    active, expiry_dt = is_student_premium_active(student, now=current_time)
+    intro_used = bool(student.get("intro_price_used", False))
+
+    amount = RENEWAL_PRICE if intro_used else INTRO_PRICE
+    tier = "renewal" if intro_used else "intro"
+    days_remaining = (
+        max(0, math.ceil((expiry_dt - current_time).total_seconds() / 86400))
+        if (active and expiry_dt is not None)
+        else 0
+    )
+
+    return {
+        "student_id": student_id,
+        "university": university,
+        "premium": active,
+        "premium_expires_at": expiry_dt.isoformat() if expiry_dt else None,
+        "days_remaining": days_remaining,
+        "intro_price_used": intro_used,
+        "tier": tier,
+        "amount": amount,
+        "currency": "ZMW",
+        "intro_price": INTRO_PRICE,
+        "renewal_price": RENEWAL_PRICE,
+        "duration_days": SUBSCRIPTION_DAYS,
+    }
 
 # ------------------------------
 # Promo decision logic (unchanged)
@@ -322,32 +372,27 @@ async def process_collection(
         return {"ok": False, "error": str(e)}
 
 # ------------------------------
-# Premium expiry check (unchanged)
+# Premium expiry check (automated daily sweep)
 # ------------------------------
 def check_and_update_premium_expiry():
-    from google.cloud import firestore
-    now = datetime.utcnow()
+    now = datetime.now(timezone.utc)
+    updated_count = 0
 
-    universities = firestore.Client().collection("USERS").stream()
-
+    universities = db.collection("USERS").stream()
     for uni_doc in universities:
         university = uni_doc.id
-        students = firestore.Client().collection("USERS").document(university).collection("students").stream()
+        students = db.collection("USERS").document(university).collection("students").stream()
 
         for doc in students:
-            student_id = doc.id
-            student = doc.to_dict()
+            student = doc.to_dict() or {}
+            active, expiry_dt = is_student_premium_active(student, now=now)
+            if expiry_dt is not None and not active and student.get("premium", False):
+                doc.reference.update({
+                    "premium": False,
+                    "premiumExpiredAt": now.isoformat(),
+                    "updated_at": now.isoformat(),
+                })
+                updated_count += 1
 
-            expiry_str = student.get("premiumExpiresAt")
-            if not expiry_str:
-                continue
-
-            try:
-                expiry = datetime.fromisoformat(expiry_str)
-            except Exception:
-                continue
-
-            if now > expiry:
-                student["premium"] = False
-                student["premiumExpiredAt"] = now.isoformat()
-                save_student_record(student_id, university, student)
+    logger.info("[EXPIRY CHECK] Deactivated %d expired student subscriptions", updated_count)
+    return updated_count

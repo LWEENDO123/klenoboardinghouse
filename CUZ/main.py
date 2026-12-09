@@ -11,12 +11,18 @@ import urllib.parse
 import hmac
 import hashlib
 from datetime import datetime
+from dotenv import load_dotenv
+
+load_dotenv()
+
 from fastapi.staticfiles import StaticFiles
 # FastAPI core + responses
 from fastapi import FastAPI, Depends, Request, APIRouter, HTTPException, status, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse, Response, FileResponse
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse, Response, FileResponse, RedirectResponse
 from CUZ.HOME.user_routes import list_admin_bucket_contents
+from CUZ.utils.token_utils import resolve_yango_redirect_token
 from firebase_admin import messaging
 
 
@@ -32,7 +38,7 @@ from CUZ.yearbook.profile.storage import s3_client, RAILWAY_BUCKET
 # ------------------------------
 from CUZ.yearbook.profile.events import router as event_router
 from fastapi.staticfiles import StaticFiles
-from CUZ.Notification.notification import router as notification_router, notify_upcoming_events
+from CUZ.Notification.notification import router as notification_router, process_upcoming_events
 from CUZ.USERS.user_routes import router as user_router
 from CUZ.Available.checkboarding import router as available_router
 from CUZ.PINNED.pinned import router as pinned_router
@@ -41,12 +47,22 @@ from CUZ.HOME.add_boardinghouse import router as boardinghouse_router
 from CUZ.HOME.user_routes import router as user_home_router
 from CUZ.Store.store import router as store_router
 from CUZ.ProxyLocation.fine_me import router as proxily_router
+from CUZ.routers.region_router import router as region_router
 from CUZ.core.security import get_current_user
 from CUZ.yearbook.profile.video import router as video_router
 
 # Payment modules
-from CUZ.payment.firestore_adapter import get_student_record, save_student_record
-from CUZ.payment.lenco_gateway import router as lenco_router
+from CUZ.payment.firestore_adapter import (
+    get_student_record,
+    save_student_record,
+    find_payment_record,
+    finalize_payment_and_unlock_atomic,
+)
+from CUZ.payment.lenco_gateway import (
+    router as lenco_router,
+    verify_lenco_signature,
+    _classify_lenco_status,
+)
 from CUZ.payment.payment_orchestrator import (
     check_and_update_premium_expiry,
     process_payout,
@@ -56,12 +72,17 @@ from CUZ.payment.payment_orchestrator import (
 # Firebase bootstrap (Railway)
 logger = logging.getLogger("firebase.bootstrap")
 CREDS_JSON_ENV = "GOOGLE_APPLICATION_CREDENTIALS_JSON"
-CREDS_PATH = "/app/firebase.json"
+# Railway can provide the credentials as JSON. For local Windows hosting, use
+# FIREBASE_CREDENTIALS_PATH or GOOGLE_APPLICATION_CREDENTIALS instead.
+CREDS_PATH = os.getenv(
+    "FIREBASE_CREDENTIALS_PATH",
+    os.path.join(os.path.dirname(__file__), "firebase.json"),
+)
 
 if CREDS_JSON_ENV in os.environ and not os.path.exists(CREDS_PATH):
     try:
         creds = json.loads(os.environ[CREDS_JSON_ENV])
-        with open(CREDS_PATH, "w") as f:
+        with open(CREDS_PATH, "w", encoding="utf-8") as f:
             json.dump(creds, f)
         os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = CREDS_PATH
         logger.info("🔥 Firebase credentials written to %s", CREDS_PATH)
@@ -199,6 +220,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(GZipMiddleware, minimum_size=500)
 
 # Rate limiter
 limiter = Limiter(key_func=get_remote_address, default_limits=["1000/hour"])
@@ -265,39 +287,92 @@ async def lenco_webhook(request: Request):
             logger.warning("[WEBHOOK] No signature header found. Rejecting.")
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing signature header")
 
-        if not _verify_webhook_signature(WEBHOOK_SIGNING_SECRET, raw_body, header_sig):
+        sig_ok = verify_lenco_signature(header_sig, raw_body) or _verify_webhook_signature(
+            WEBHOOK_SIGNING_SECRET, raw_body, header_sig
+        )
+        if not sig_ok:
             logger.warning("[WEBHOOK] Signature mismatch.")
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid signature")
 
         try:
-            data = await request.json()
+            payload = await request.json()
         except Exception:
             import json as _json
-            data = _json.loads(raw_body.decode("utf-8"))
+            payload = _json.loads(raw_body.decode("utf-8"))
 
-        transaction_id = data.get("id")
-        status_val = data.get("status")
-        metadata = data.get("metadata", {})
+        event = str(payload.get("event") or "").strip().lower()
+        tx = payload.get("data") if isinstance(payload.get("data"), dict) else payload
 
-        student_id = metadata.get("student_id")
-        university = metadata.get("university")
+        lenco_id = tx.get("id")
+        reference = tx.get("reference")
+        raw_status = tx.get("status")
+        metadata = tx.get("metadata") if isinstance(tx.get("metadata"), dict) else {}
 
-        if not student_id or not university:
-            logger.error("[WEBHOOK] Missing student_id or university in metadata")
-            return JSONResponse(status_code=400, content={"ok": False, "error": "Missing student_id or university"})
+        if event in {"collection.successful", "transaction.successful"}:
+            norm_status = "SUCCESS"
+        elif event in {"collection.failed", "transaction.failed"}:
+            norm_status = "FAILED"
+        else:
+            norm_status = _classify_lenco_status(raw_status)
 
-        logger.info(f"[WEBHOOK] student_id={student_id} university={university} status={status_val} transaction_id={transaction_id}")
+        record = find_payment_record(reference=reference, lenco_id=lenco_id)
+        effective_ref = (record or {}).get("reference") or reference or lenco_id
+        student_id = (record or {}).get("student_id") or metadata.get("student_id")
+        university = (record or {}).get("university") or metadata.get("university")
 
-        student = get_student_record(student_id, university) or {}
-        if status_val and str(status_val).upper() == "SUCCESSFUL":
-            now = datetime.utcnow()
-            student["premium"] = True
-            student["premiumActivatedAt"] = now.isoformat()
-            student["premiumExpiresAt"] = (now + relativedelta(months=1)).isoformat()
-            save_student_record(student_id, university, student)
-            logger.info(f"[WEBHOOK] Premium activated for {student_id}@{university}")
+        if not effective_ref or not student_id or not university:
+            logger.info(
+                "[WEBHOOK] Ignoring unmatched/non-student event=%s reference=%s id=%s",
+                event,
+                reference,
+                lenco_id,
+            )
+            return {"ok": True, "ignored": True, "reason": "unmatched_reference"}
 
-        return {"ok": True, "transaction_id": transaction_id, "status": status_val}
+        if norm_status not in {"SUCCESS", "FAILED"}:
+            logger.info(
+                "[WEBHOOK] Non-terminal event=%s status=%s reference=%s",
+                event,
+                raw_status,
+                effective_ref,
+            )
+            return {"ok": True, "reference": effective_ref, "status": norm_status}
+
+        fallback_amount = None
+        if tx.get("amount") is not None:
+            try:
+                fallback_amount = float(tx.get("amount"))
+            except (TypeError, ValueError):
+                fallback_amount = None
+
+        result = finalize_payment_and_unlock_atomic(
+            reference=effective_ref,
+            status=norm_status,
+            lenco_id=lenco_id,
+            raw_payload=tx,
+            fallback_student_id=student_id,
+            fallback_university=university,
+            fallback_amount=fallback_amount,
+            fallback_operator=(tx.get("operator") or metadata.get("operator")),
+        )
+        logger.info(
+            "[WEBHOOK] Processed ref=%s student=%s@%s status=%s unlocked=%s already=%s",
+            effective_ref,
+            student_id,
+            university,
+            norm_status,
+            result.get("unlocked"),
+            result.get("already_unlocked"),
+        )
+        return {
+            "ok": True,
+            "transaction_id": lenco_id,
+            "reference": effective_ref,
+            "status": norm_status,
+            "unlocked": bool(result.get("unlocked")),
+            "already_unlocked": bool(result.get("already_unlocked")),
+            "premium_expires_at": result.get("premium_expires_at"),
+        }
 
     except HTTPException:
         raise
@@ -338,7 +413,7 @@ async def scan_premium_status_changes():
 
     try:
 
-        universities = ["CUZ", "UNZA", "CBU"]
+        universities = ["CUZ", "UNZAM", "CHRESO", "UNILUS"]
 
         for uni in universities:
 
@@ -422,6 +497,7 @@ app.include_router(notification_router, dependencies=[Depends(get_current_user)]
 app.include_router(boardinghouse_router, dependencies=[Depends(get_current_user)])
 app.include_router(store_router, dependencies=[Depends(get_current_user)])
 app.include_router(proxily_router, dependencies=[Depends(get_current_user)])
+app.include_router(region_router, dependencies=[Depends(get_current_user)])
 app.include_router(lenco_router, dependencies=[Depends(get_current_user)])
 app.include_router(video_router)
 
@@ -439,6 +515,21 @@ app.include_router(video_router)
 @limiter.limit("5/minute")
 async def ping(request: Request):
     return {"message": "pong"}
+
+
+@app.get("/r/{token}", include_in_schema=False)
+async def redirect_opaque_route(token: str):
+    target_url = resolve_yango_redirect_token(token)
+    if not target_url:
+        raise HTTPException(status_code=404, detail="Route link expired. Return to KLENO and try again.")
+    return RedirectResponse(
+        url=target_url,
+        status_code=302,
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Referrer-Policy": "no-referrer",
+        },
+    )
 
 # Premium expiry check endpoint (manual trigger)
 @app.post("/payments/check-expiry")
@@ -467,9 +558,9 @@ async def startup_event():
     )
 
     # Event notifications
-    for uni in ["CUZ", "UNZA", "CBU"]:
+    for uni in ["CUZ", "UNZAM", "CHRESO", "UNILUS"]:
         scheduler.add_job(
-            lambda u=uni: asyncio.create_task(notify_upcoming_events(u)),
+            lambda u=uni: asyncio.create_task(process_upcoming_events(u)),
             "cron",
             hour=7,
         )
@@ -515,99 +606,6 @@ async def test_payment(req: PaymentRequest):
         logger.error(f"[PAYMENT TEST] Error: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Payment failed: {str(e)}")
 
-
-
-# ------------------------------
-# Messages endpoints (already protected via router dependency)
-# ------------------------------
-@messages_router.get("/{university}/{student_id}")
-async def get_student_messages(
-    university: str,
-    student_id: str,
-    page: int = Query(1, ge=1),
-    limit: int = Query(10, ge=1, le=50),
-    current_user: dict = Depends(get_current_user),
-):
-    """Fetch personal messages for a student."""
-    # Ownership check
-    if current_user.get("user_id") != student_id or current_user.get("university") != university:
-        raise HTTPException(status_code=403, detail="Not authorized")
-
-    try:
-        coll_ref = (
-            db.collection("MESSAGES")
-            .document(university)
-            .collection("students")
-            .document(student_id)
-            .collection("messages")
-        )
-
-        docs = list(coll_ref.stream())
-        messages = []
-        for doc in docs:
-            data = doc.to_dict() or {}
-            messages.append(
-                {
-                    "id": doc.id,
-                    "title": data.get("title"),
-                    "body": data.get("body"),
-                    "timestamp": data.get("timestamp"),
-                    "read": data.get("read", False),
-                    "type": data.get("type", "system"),
-                }
-            )
-
-        # Sort by timestamp descending
-        messages.sort(key=lambda m: m.get("timestamp", "") or "", reverse=True)
-
-        # Pagination logic
-        start = (page - 1) * limit
-        end = min(start + limit, len(messages))
-        paginated = messages[start:end]
-
-        return {
-            "data": paginated,
-            "total": len(messages),
-            "total_pages": (len(messages) + limit - 1) // limit,
-            "current_page": page,
-        }
-
-    except Exception as e:
-        logger.exception("❌ get_student_messages error: %s", e)
-        raise HTTPException(status_code=500, detail=f"Error fetching messages: {str(e)}")
-
-
-@messages_router.put("/{university}/{student_id}/{message_id}/read")
-async def mark_message_read(
-    university: str,
-    student_id: str,
-    message_id: str,
-    current_user: dict = Depends(get_current_user),
-):
-    """Mark a message as read for a student."""
-    if current_user.get("user_id") != student_id or current_user.get("university") != university:
-        raise HTTPException(status_code=403, detail="Not authorized")
-
-    try:
-        doc_ref = (
-            db.collection("MESSAGES")
-            .document(university)
-            .collection("students")
-            .document(student_id)
-            .collection("messages")
-            .document(message_id)
-        )
-
-        doc = doc_ref.get()
-        if not doc.exists:
-            raise HTTPException(status_code=404, detail="Message not found")
-
-        doc_ref.set({"read": True}, merge=True)
-        return {"ok": True, "message": "Message marked as read"}
-
-    except Exception as e:
-        logger.exception("❌ mark_message_read error: %s", e)
-        raise HTTPException(status_code=500, detail=str(e))
 
 
 # ------------------------------
@@ -685,10 +683,12 @@ async def register_device(
     # Ownership check
     if current_user:
         logger.debug("Current user context: %s", current_user)
-        if (
-            current_user.get("user_id") != req.user_id
-            or current_user.get("university") != req.university
-        ):
+        role_upper = str(current_user.get("role") or "").lower()
+        uni_mismatch = (
+            role_upper not in ("admin", "landlord")
+            and current_user.get("university") != req.university
+        )
+        if current_user.get("user_id") != req.user_id or uni_mismatch:
             logger.warning("Unauthorized device registration attempt")
             raise HTTPException(status_code=403, detail="Not authorized")
 

@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Query
 from typing import Optional
-from .region_router import recalculate_origin, resolve_region_offset
+from .region_router import build_yango_link_bundle, recalculate_origin, resolve_region_offset
 
 router = APIRouter(prefix="/directions", tags=["Directions"])
 
@@ -47,15 +47,17 @@ def yango_directions(
     new_origin_lat, new_origin_lon = recalculate_origin(origin_lat, origin_lon, region)
     adj_dest_lat, adj_dest_lon = resolve_region_offset(region, dest_lat, dest_lon)
 
-    link = (
-        f"yango://route?"
-        f"start-lat={new_origin_lat}&start-lon={new_origin_lon}"
-        f"&end-lat={adj_dest_lat}&end-lon={adj_dest_lon}"
-        f"&ref=proxy_location_app"
+    links = build_yango_link_bundle(
+        end_lat=adj_dest_lat,
+        end_lon=adj_dest_lon,
+        start_lat=new_origin_lat,
+        start_lon=new_origin_lon,
+        ref="proxy_location_app",
     )
     return {
+        **links,
         "region": region or "none",
         "adjusted_origin": [new_origin_lat, new_origin_lon],
         "adjusted_destination": [adj_dest_lat, adj_dest_lon],
-        "yango_url": link
+        "yango_url": links["app_link"],
     }

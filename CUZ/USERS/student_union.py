@@ -9,6 +9,7 @@ from Event.models import Event
 from core.firebase import db as core_db
 from core.config import CLUSTERS
 from core.security import get_student_union_or_higher
+from CUZ.Notification.notification import broadcast_event_notification
 from datetime import datetime
 import random
 
@@ -181,46 +182,23 @@ async def create_union_event_both(university: str, event: Event, current_user: d
         for uni in cluster_unis:
             core_db.collection("EVENT").document(uni).collection("events").document(event_id).set(event_data)
 
-    # Step 3: Send notification
-    try:
-        payload = {
-            "event_id": event_id,
-            "detail_url": "",
-            "image_url": event.image_url or "",
-            "video_url": event.video_url or ""
-        }
-        message = messaging.Message(
-            notification=messaging.Notification(
-                title=f"New Event: {event.title}",
-                body=f"{event.title} scheduled on {event.date} at {event.time}"
-            ),
-            topic=f"university_{university}",
-            data={k: str(v) for k, v in payload.items()}
-        )
-        fcm_response = messaging.send(message)
-
-        # Store notification in Firestore
-        notif_data = {
-            "title": f"New Event: {event.title}",
-            "body": f"{event.title} scheduled on {event.date} at {event.time}",
-            "category": "university",
-            "event_id": event_id,
-            "image_url": event.image_url,
-            "video_url": event.video_url,
-            "timestamp": datetime.utcnow(),
-            "read_by": []
-        }
-        core_db.collection("USERS").document(university).collection("notifications").add(notif_data)
-    except Exception as e:
-        # log but don’t block event creation if notification fails
-        print(f"Notification error: {e}")
-        fcm_response = None
+    # Step 3: Send cluster-aware notification
+    notify_result = broadcast_event_notification(
+        university,
+        event_id=event_id,
+        title=f"New Event: {event.title}",
+        body=f"{event.title} scheduled on {event.date} at {event.time}",
+        image_url=event.image_url,
+        video_url=event.video_url,
+        expand_cluster=True,
+    )
+    fcm_response = notify_result["fcm"].get(university)
 
     return {
         "message": "✅ Event created in both scoped and global collections, notification sent",
         "event_id": event_id,
         "data": event_data,
-        "cluster": CLUSTERS.get(university, [university]),
+        "cluster": notify_result["notified_universities"],
         "fcm_response": fcm_response
     }
 

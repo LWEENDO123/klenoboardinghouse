@@ -40,6 +40,7 @@ from CUZ.core.security import (
     create_access_token,
     get_password_hash,
     verify_password,
+    is_student_premium_active,
 )
 from CUZ.core.tokens import (
     create_refresh_token,
@@ -90,6 +91,7 @@ async def student_signup(
         user_dict["password"] = get_password_hash(raw_pw)
         user_dict["role"] = "student"
         user_dict["premium"] = False
+        user_dict["intro_price_used"] = False
 
         # Expanded duplicate check
         from .firebase import user_exists
@@ -172,8 +174,19 @@ async def landlord_signup(
             })
             raise HTTPException(status_code=400, detail="Duplicate user detected (email/phone/name)")
 
+        from .firebase import link_boardinghouses_by_phone
         success = await save_landlord_to_firebase(user_dict)
         if success:
+            linked_houses = link_boardinghouses_by_phone(
+                user_dict["user_id"],
+                user_dict.get("phone_number", ""),
+            )
+            if linked_houses and not (user_dict.get("boarding_house") or "").strip():
+                db.collection("LANDLORDS").document(user_dict["user_id"]).set(
+                    {"boarding_house": linked_houses[0]["name"]},
+                    merge=True,
+                )
+
             access_token = create_access_token(
                 data={
                     "sub": user_dict["email"],
@@ -181,19 +194,34 @@ async def landlord_signup(
                     "premium": False,
                     "user_id": user_dict["user_id"],
                     "university": user_dict.get("university", "ALL"),
-                }
+                },
+                expires_delta=timedelta(days=1),
+            )
+            ip = request.client.host if request.client else "unknown"
+            user_agent = request.headers.get("user-agent", "unknown")
+            refresh_token = create_refresh_token(
+                user_dict["user_id"],
+                "landlord",
+                user_dict.get("university") or "ALL",
+                ip,
+                user_agent,
             )
             log_event("signup_success", {
                 "role": "landlord",
                 "email": user_dict["email"],
-                "user_id": user_dict["user_id"]
+                "user_id": user_dict["user_id"],
+                "linked_count": len(linked_houses),
             })
             return {
                 "access_token": access_token,
+                "refresh_token": refresh_token,
                 "token_type": "bearer",
                 "message": "Landlord signup successful",
+                "role": "landlord",
                 "user_id": user_dict["user_id"],
+                "first_name": user_dict.get("first_name", ""),
                 "university": user_dict.get("university", "ALL"),
+                "linked_boardinghouses": linked_houses,
             }
         raise HTTPException(status_code=400, detail="Landlord already exists")
     except HTTPException:
@@ -307,14 +335,18 @@ async def login(
         # Fetch user depending on context
         # ---------------------------
         user_data = None
-        if university:
+        uni_norm = (university or "").strip().upper()
+        if uni_norm in ("", "ALL", "LANDLORD"):
+            user_data = await get_landlord_by_email(form_data.username)
+        else:
             user_data = await get_student_by_email(form_data.username, university)
             if not user_data:
                 user_data = await get_union_member_by_email(form_data.username, university)
-        else:
-            user_data = await get_landlord_by_email(form_data.username)
+            if not user_data:
+                user_data = await get_landlord_by_email(form_data.username)
 
         if not user_data:
+            logger.warning("Login rejected: no account found for selected university=%s", university or "landlord")
             raise HTTPException(status_code=401, detail="User not found")
 
         # ---------------------------
@@ -322,16 +354,26 @@ async def login(
         # ---------------------------
         valid = verify_password(form_data.password, user_data["password"])
         if not valid:
+            logger.warning(
+                "Login rejected: password mismatch for account university=%s",
+                user_data.get("university") or university or "landlord",
+            )
             raise HTTPException(status_code=401, detail="Invalid credentials")
 
         # ---------------------------
         # Issue JWT access token (1 day expiry)
         # ---------------------------
+        if user_data.get("role") == "student":
+            active_premium, expiry_dt = is_student_premium_active(user_data)
+        else:
+            active_premium = bool(user_data.get("premium", False))
+            expiry_dt = None
+
         access_token = create_access_token(
             data={
                 "sub": user_data["email"],
                 "role": user_data["role"],
-                "premium": user_data.get("premium", False),
+                "premium": active_premium,
                 "user_id": user_data["user_id"],
                 "university": user_data.get("university"),
             },
@@ -375,6 +417,9 @@ async def login(
             "role": user_data["role"],
             "user_id": user_data["user_id"],
             "university": user_data.get("university"),
+            "premium": active_premium,
+            "premium_expires_at": expiry_dt.isoformat() if expiry_dt else None,
+            "intro_price_used": bool(user_data.get("intro_price_used", False)),
             "expires_in": 24 * 60 * 60,
             "device_token": device_token,  # 🔹 include this
         }
@@ -546,6 +591,27 @@ async def refresh_tokens(
         logger.exception("Unexpected error during token refresh")
         raise HTTPException(status_code=500, detail=f"Error refreshing token: {str(e)}")
 
+
+
+@router.get("/admin/landlords")
+async def list_landlords(current_user: dict = Depends(get_current_admin)):
+    """List registered landlords (without password hashes) for admin assignment dropdowns."""
+    try:
+        items = []
+        for doc in db.collection("LANDLORDS").stream():
+            data = doc.to_dict() or {}
+            items.append({
+                "user_id": str(data.get("user_id") or doc.id),
+                "first_name": data.get("first_name", ""),
+                "last_name": data.get("last_name", ""),
+                "email": data.get("email", ""),
+                "phone_number": data.get("phone_number", ""),
+                "boarding_house": data.get("boarding_house", ""),
+            })
+        items.sort(key=lambda x: f"{x.get('first_name', '')} {x.get('last_name', '')}".lower())
+        return {"data": items, "total": len(items)}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error fetching landlords: {str(e)}")
 
 
 # ---------------------------

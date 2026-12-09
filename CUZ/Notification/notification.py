@@ -1,16 +1,134 @@
 # CUZ/notification/routes.py
+import logging
 from fastapi import APIRouter, Depends, HTTPException, Query, Body
 from typing import Optional, Dict, Any
 from datetime import datetime
 
 from CUZ.core.firebase import db
+from CUZ.core.config import canonical_university, resolve_notification_universities
 from firebase_admin import messaging
 from google.cloud import firestore
 from CUZ.core.security import get_admin_or_landlord, get_student_or_admin
 
-
-
+logger = logging.getLogger("notification")
 router = APIRouter(prefix="/notification", tags=["notification"])
+
+
+def _safe_send_fcm(message: messaging.Message) -> Optional[str]:
+    """Send an FCM message without aborting Firestore writes if FCM rejects or errors."""
+    try:
+        return messaging.send(message)
+    except Exception as exc:
+        logger.warning("FCM send failed (topic=%s token=%s): %s", getattr(message, "topic", None), bool(getattr(message, "token", None)), exc)
+        return None
+
+
+def _serialize_timestamp(val: Any) -> Any:
+    if hasattr(val, "to_datetime"):
+        return val.to_datetime().isoformat()
+    if isinstance(val, datetime):
+        return val.isoformat()
+    return val
+
+
+def _format_room_field(field: str) -> str:
+    return (
+        field.replace("_count", "")
+        .replace("sharedroom_", "")
+        .replace("singleroom", "single room")
+        .replace("apartment", "apartment")
+    )
+
+
+def broadcast_boardinghouse_notification(
+    universities,
+    house_id: str,
+    house_name: str,
+    title: str,
+    body: str,
+    *,
+    updates: Optional[Dict[str, Any]] = None,
+    detail_url: Optional[str] = None,
+    expand_cluster: bool = True,
+) -> Dict[str, Any]:
+    """Push a boardinghouse notification to FCM topics and store it per target university."""
+    target_unis = resolve_notification_universities(universities, expand_cluster=expand_cluster)
+    resolved_detail = detail_url or f"/home/boardinghouse/{house_id}"
+    fcm_results: Dict[str, Dict[str, Optional[str]]] = {}
+
+    for univ in target_unis:
+        premium_msg = messaging.Message(
+            notification=messaging.Notification(title=title, body=body),
+            topic=f"boardinghouse_{univ}_premium",
+            data={"boardinghouse_id": str(house_id), "detail_url": resolved_detail, "university": univ},
+        )
+        generic_msg = messaging.Message(
+            notification=messaging.Notification(title=title, body=body),
+            topic=f"boardinghouse_{univ}_generic",
+            data={"boardinghouse_id": str(house_id), "detail_url": resolved_detail, "university": univ},
+        )
+        fcm_results[univ] = {
+            "premium": _safe_send_fcm(premium_msg),
+            "generic": _safe_send_fcm(generic_msg),
+        }
+
+        notif_doc: Dict[str, Any] = {
+            "title": title,
+            "body": body,
+            "category": "boardinghouse",
+            "boardinghouse_id": str(house_id),
+            "boardinghouse_name": house_name,
+            "detail_url": resolved_detail,
+            "university": univ,
+            "timestamp": datetime.utcnow(),
+            "read_by": [],
+        }
+        if updates:
+            notif_doc["updates"] = updates
+        db.collection("USERS").document(univ).collection("notifications").add(notif_doc)
+
+    return {"notified_universities": target_unis, "fcm": fcm_results}
+
+
+def broadcast_event_notification(
+    university: str,
+    event_id: str,
+    title: str,
+    body: str,
+    *,
+    image_url: Optional[str] = None,
+    video_url: Optional[str] = None,
+    expand_cluster: bool = False,
+) -> Dict[str, Any]:
+    """Push an event notification to FCM university topics and store it per target university."""
+    target_unis = resolve_notification_universities(university, expand_cluster=expand_cluster)
+    fcm_results: Dict[str, Optional[str]] = {}
+
+    for univ in target_unis:
+        msg = messaging.Message(
+            notification=messaging.Notification(title=title, body=body),
+            topic=f"university_{univ}",
+            data={
+                "event_id": str(event_id or ""),
+                "university": univ,
+                "image_url": str(image_url or ""),
+                "video_url": str(video_url or ""),
+            },
+        )
+        fcm_results[univ] = _safe_send_fcm(msg)
+        db.collection("USERS").document(univ).collection("notifications").add({
+            "title": title,
+            "body": body,
+            "category": "university",
+            "event_id": event_id,
+            "image_url": image_url,
+            "video_url": video_url,
+            "university": univ,
+            "timestamp": datetime.utcnow(),
+            "read_by": [],
+        })
+
+    return {"notified_universities": target_unis, "fcm": fcm_results}
 
 # -------------------------
 # -------------------------
@@ -169,9 +287,10 @@ async def send_notification(
                 topic=topic,
                 data={k: str(v) for k, v in payload.items()},
             )
-        fcm_response = messaging.send(message)
+        fcm_response = _safe_send_fcm(message)
 
         # ✅ Store in Firestore
+        canon_uni = canonical_university(university)
         notif_data = {
             "title": title,
             "body": body,
@@ -185,9 +304,11 @@ async def send_notification(
             "timestamp": datetime.utcnow(),
             "read_by": [],
         }
-        db.collection("USERS").document(university).collection("notifications").add(notif_data)
+        db.collection("USERS").document(canon_uni).collection("notifications").add(notif_data)
 
         return {"message": "Notification sent", "fcm_response": fcm_response}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error sending notification: {str(e)}")
     
@@ -201,51 +322,59 @@ async def get_notifications(
     student_id: str = Query(...),
     page: int = Query(1, ge=1),
     limit: int = Query(10, ge=1, le=50),
-    category: Optional[str] = Query(None, enum=["party", "university", "boardinghouse", "tracking"]),
+    category: Optional[str] = Query(None, enum=["party", "university", "boardinghouse", "tracking", "payment"]),
     current_user: dict = Depends(get_student_or_admin),
 ):
+    canon_req = canonical_university(university)
+    canon_user = canonical_university(current_user.get("university"))
+    is_admin = current_user.get("role") == "admin"
+
     # ✅ Identity enforcement
-    if student_id != current_user.get("user_id"):
+    if not is_admin and student_id != current_user.get("user_id"):
         raise HTTPException(status_code=403, detail="Invalid student ID")
-    if university != current_user.get("university"):
+    if not is_admin and canon_req != canon_user:
         raise HTTPException(status_code=403, detail="University mismatch")
 
     try:
-        notifications_ref = db.collection("USERS").document(university).collection("notifications")
-        if category:
-            notifications_ref = notifications_ref.where("category", "==", category)
-
+        notifications_ref = db.collection("USERS").document(canon_req).collection("notifications")
         docs = list(
             notifications_ref.order_by("timestamp", direction=firestore.Query.DESCENDING).stream()
         )
 
         notifications = []
         for doc in docs:
-            data = doc.to_dict()
-            is_read = student_id in data.get("read_by", [])
+            data = doc.to_dict() or {}
+            doc_category = data.get("category")
+
+            # Privacy filter: landlord tracking is private; personal student notifications belong only to that student.
+            if not is_admin:
+                if doc_category == "tracking":
+                    continue
+                owner_student_id = data.get("student_id")
+                if owner_student_id and owner_student_id != student_id:
+                    continue
+
+            if category and doc_category != category:
+                continue
+
+            is_read = student_id in (data.get("read_by") or [])
 
             # ✅ Parse structured updates if present
             structured_updates = {}
             if "updates" in data and isinstance(data["updates"], dict):
                 for field, value in data["updates"].items():
                     if field.endswith("_count") and isinstance(value, int):
-                        # Example: sharedroom_12_count → {"12-shared": 2}
-                        room_type = field.replace("_count", "").replace("sharedroom_", "") \
-                                         .replace("singleroom", "single room") \
-                                         .replace("apartment", "apartment")
-                        structured_updates[room_type] = value
-                    elif field in ["sharedroom_12","sharedroom_6","sharedroom_5","sharedroom_4",
-                                   "sharedroom_3","sharedroom_2","singleroom","apartment"]:
-                        room_type = field.replace("sharedroom_", "") \
-                                         .replace("singleroom", "single room") \
-                                         .replace("apartment", "apartment")
-                        structured_updates[room_type] = value
+                        structured_updates[_format_room_field(field)] = value
+                    elif field in ["sharedroom_12", "sharedroom_6", "sharedroom_5", "sharedroom_4",
+                                   "sharedroom_3", "sharedroom_2", "singleroom", "apartment"]:
+                        structured_updates[_format_room_field(field)] = value
 
+            serialized = {k: _serialize_timestamp(v) for k, v in data.items()}
             notifications.append({
                 "id": doc.id,
-                **data,
+                **serialized,
                 "read": is_read,
-                "structured_updates": structured_updates  # ✅ new field
+                "structured_updates": structured_updates,
             })
 
         # ✅ Pagination
@@ -263,6 +392,42 @@ async def get_notifications(
         raise HTTPException(status_code=500, detail=f"Error fetching notifications: {str(e)}")
 
 
+@router.put("/{university}/{notification_id}/read")
+async def mark_notification_read(
+    university: str,
+    notification_id: str,
+    student_id: str = Query(...),
+    current_user: dict = Depends(get_student_or_admin),
+):
+    """Mark a university or personal notification as read by adding student_id to read_by."""
+    canon_req = canonical_university(university)
+    canon_user = canonical_university(current_user.get("university"))
+    is_admin = current_user.get("role") == "admin"
+
+    if not is_admin and student_id != current_user.get("user_id"):
+        raise HTTPException(status_code=403, detail="Invalid student ID")
+    if not is_admin and canon_req != canon_user:
+        raise HTTPException(status_code=403, detail="University mismatch")
+
+    try:
+        doc_ref = (
+            db.collection("USERS")
+            .document(canon_req)
+            .collection("notifications")
+            .document(notification_id)
+        )
+        snap = doc_ref.get()
+        if not snap.exists:
+            raise HTTPException(status_code=404, detail="Notification not found")
+
+        doc_ref.update({"read_by": firestore.ArrayUnion([student_id])})
+        return {"ok": True, "id": notification_id, "read": True}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error marking notification read: {str(e)}")
+
+
 
 # -------------------------
 # Boardinghouse update notification
@@ -276,32 +441,26 @@ async def notify_boardinghouse_update(
 ):
     """
     Landlord/admin triggers a boardinghouse update notification.
-    Broadcasts detailed availability (room types + counts) to premium and generic student topics.
+    Broadcasts detailed availability (room types + counts) across the house's campus cluster.
     """
     house_ref = db.collection("BOARDINGHOUSES").document(house_id)
     house_doc = house_ref.get()
     if not house_doc.exists:
         raise HTTPException(status_code=404, detail="Boardinghouse not found")
 
-    house = house_doc.to_dict()
+    house = house_doc.to_dict() or {}
     bh_name = house.get("name", "Boardinghouse")
 
     # ✅ Build detailed availability message
     room_msgs = []
     for field, value in updates.items():
-        # Example: {"sharedroom_12_count": 2}
         if field.endswith("_count") and isinstance(value, int):
-            room_type = field.replace("_count", "").replace("sharedroom_", "") \
-                             .replace("singleroom", "single room") \
-                             .replace("apartment", "apartment")
-            room_msgs.append(f"{value} space(s) in {room_type}")
-        elif field in ["sharedroom_12","sharedroom_6","sharedroom_5","sharedroom_4",
-                       "sharedroom_3","sharedroom_2","singleroom","apartment"]:
-            if value and value.lower() == "available":
-                room_type = field.replace("sharedroom_", "") \
-                                 .replace("singleroom", "single room") \
-                                 .replace("apartment", "apartment")
-                room_msgs.append(f"{room_type} available")
+            room_msgs.append(f"{value} space(s) in {_format_room_field(field)}")
+        elif field in ["sharedroom_12", "sharedroom_6", "sharedroom_5", "sharedroom_4",
+                       "sharedroom_3", "sharedroom_2", "singleroom", "apartment"]:
+            norm_val = str(value or "").strip().lower()
+            if "available" in norm_val and "unavailable" not in norm_val:
+                room_msgs.append(f"{_format_room_field(field)} available")
 
     if room_msgs:
         detailed_body = f"{bh_name} has new openings: " + ", ".join(room_msgs)
@@ -309,41 +468,84 @@ async def notify_boardinghouse_update(
         detailed_body = f"{bh_name} has updated its listings."
 
     detailed_title = f"Update at {bh_name}"
-
-    premium_topic = f"boardinghouse_{university}_premium"
-    generic_topic = f"boardinghouse_{university}_generic"
-
-    # ✅ Premium notification
-    premium_msg = messaging.Message(
-        notification=messaging.Notification(title=detailed_title, body=detailed_body),
-        topic=premium_topic,
-        data={"boardinghouse_id": house_id}
+    source_unis = house.get("universities") or [university]
+    result = broadcast_boardinghouse_notification(
+        source_unis,
+        house_id=house_id,
+        house_name=bh_name,
+        title=detailed_title,
+        body=detailed_body,
+        updates=updates,
+        detail_url=f"/home/boardinghouse/{house_id}",
+        expand_cluster=True,
     )
-    messaging.send(premium_msg)
 
-    # ✅ Generic notification
-    generic_msg = messaging.Message(
-        notification=messaging.Notification(title="Boardinghouse Update", body=detailed_body),
-        topic=generic_topic,
-        data={"boardinghouse_id": house_id}
-    )
-    messaging.send(generic_msg)
-
-    # ✅ Store in Firestore
-    notif_data = {
-        "title": detailed_title,
-        "body": detailed_body,
-        "category": "boardinghouse",
-        "boardinghouse_id": house_id,
-        "updates": updates,
-        "timestamp": datetime.utcnow(),
-        "read_by": []
+    return {
+        "message": "Boardinghouse update notifications sent",
+        "details": room_msgs,
+        "notified_universities": result["notified_universities"],
     }
-    db.collection("USERS").document(university).collection("notifications").add(notif_data)
-
-    return {"message": "Boardinghouse update notifications sent", "details": room_msgs}
 
 
+async def process_upcoming_events(university: str) -> Dict[str, Any]:
+    """Check EVENT and Yearbook/profile/events for upcoming reminders (14, 2, 0 days away)."""
+    canon_uni = canonical_university(university)
+    events_by_key: Dict[str, Dict[str, Any]] = {}
+
+    sources = [
+        db.collection("EVENT").document(canon_uni).collection("events"),
+        db.collection("Yearbook").document("profile").collection("events").document(canon_uni).collection("events"),
+    ]
+    for ref in sources:
+        try:
+            for doc in ref.stream():
+                d = doc.to_dict() or {}
+                d.setdefault("event_id", doc.id)
+                key = str(d.get("event_id") or f"{d.get('title')}|{d.get('date')}")
+                events_by_key.setdefault(key, d)
+        except Exception as exc:
+            logger.warning("Failed reading events for %s: %s", canon_uni, exc)
+
+    now = datetime.utcnow()
+    notifications_sent = []
+    for e in events_by_key.values():
+        raw_date = str(e.get("date") or "").strip()
+        if not raw_date:
+            continue
+        try:
+            event_date = datetime.fromisoformat(raw_date.replace("Z", "+00:00")).replace(tzinfo=None)
+        except Exception:
+            continue
+
+        if event_date.month != now.month or event_date.year != now.year:
+            continue
+
+        days_to_go = (event_date.date() - now.date()).days
+        ev_title = e.get("title") or "Campus Event"
+        ev_time = e.get("time") or ""
+
+        if days_to_go == 14:
+            title = f"Upcoming Event: {ev_title}"
+            body = f"Mark your calendars! {ev_title} is scheduled for {raw_date}" + (f" at {ev_time}." if ev_time else ".")
+        elif days_to_go == 2:
+            title = f"{ev_title} is Almost Here!"
+            body = f"Only 48 hours to go until {ev_title} begins. Get ready!"
+        elif days_to_go == 0:
+            title = f"Today: {ev_title}"
+            body = f"The wait is over! {ev_title} is happening today" + (f" at {ev_time}." if ev_time else ".")
+        else:
+            continue
+
+        broadcast_event_notification(
+            canon_uni,
+            event_id=str(e.get("event_id") or ""),
+            title=title,
+            body=body,
+            expand_cluster=False,
+        )
+        notifications_sent.append({"event": ev_title, "days_to_go": days_to_go})
+
+    return {"message": "Event notifications processed", "notifications_sent": notifications_sent}
 
 
 # -------------------------
@@ -352,49 +554,7 @@ async def notify_boardinghouse_update(
 @router.post("/{university}/notify_events")
 async def notify_upcoming_events(university: str, current_user: dict = Depends(get_student_or_admin)):
     try:
-        docs = db.collection("EVENT").document(university).collection("events").order_by("date").get()
-        events = [doc.to_dict() for doc in docs]
-
-        now = datetime.utcnow()
-        month_events = [e for e in events if datetime.fromisoformat(e["date"]).month == now.month][:5]
-
-        notifications_sent = []
-        for e in month_events:
-            event_date = datetime.fromisoformat(e["date"])
-            days_to_go = (event_date - now).days
-
-            if days_to_go == 14:
-                title = f"Upcoming Event: {e['title']}"
-                body = f"Mark your calendars! {e['title']} is scheduled for {e['date']} at {e['time']}."
-            elif days_to_go == 2:
-                title = f"{e['title']} is Almost Here!"
-                body = f"🎉 Only 48 hours to go until {e['title']} begins. Get ready!"
-            elif days_to_go == 0:
-                title = f"Today: {e['title']}"
-                body = f"🎉 The wait is over! {e['title']} is happening today at {e['time']}."
-            else:
-                continue
-
-            message = messaging.Message(
-                notification=messaging.Notification(title=title, body=body),
-                topic=f"university_{university}",
-                data={"event_id": e.get("event_id", "")},
-            )
-            messaging.send(message)
-
-            notif_data = {
-                "title": title,
-                "body": body,
-                "category": "university",
-                "event_id": e.get("event_id"),
-                "timestamp": datetime.utcnow(),
-                "read_by": [],
-            }
-            db.collection("USERS").document(university).collection("notifications").add(notif_data)
-
-            notifications_sent.append({"event": e["title"], "days_to_go": days_to_go})
-
-        return {"message": "Event notifications processed", "notifications_sent": notifications_sent}
+        return await process_upcoming_events(university)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error notifying events: {str(e)}")
     
@@ -416,6 +576,7 @@ async def notify_student_arrival(
     Triggered when tracking detects arrival (distance < threshold).
     """
     try:
+        canon_uni = canonical_university(university)
         # Build notification payload
         title = "Student Arrival"
         body = f"Student {student_id} has arrived at boarding house {house_id}"
@@ -427,7 +588,7 @@ async def notify_student_arrival(
             topic=topic,
             data={"student_id": student_id, "boardinghouse_id": house_id},
         )
-        fcm_response = messaging.send(message)
+        fcm_response = _safe_send_fcm(message)
 
         # ✅ Store in Firestore for auditing
         notif_data = {
@@ -439,7 +600,7 @@ async def notify_student_arrival(
             "timestamp": datetime.utcnow(),
             "read_by": [],
         }
-        db.collection("USERS").document(university).collection("notifications").add(notif_data)
+        db.collection("USERS").document(canon_uni).collection("notifications").add(notif_data)
 
         # ✅ Return response
         return {
@@ -473,7 +634,7 @@ async def notify_payment_status(
     """
 
     try:
-
+        canon_uni = canonical_university(university)
         if status == "SUCCESS":
             title = "Payment Successful"
             body = f"Your payment of {amount} via {operator} was successful. Premium is now active."
@@ -505,9 +666,9 @@ async def notify_payment_status(
             }
         )
 
-        fcm_response = messaging.send(message)
+        fcm_response = _safe_send_fcm(message)
 
-        # 🗄 Store notification
+        # 🗄 Store notification under canonical university (visible only to student_id)
         notif_data = {
             "title": title,
             "body": body,
@@ -522,7 +683,7 @@ async def notify_payment_status(
         }
 
         db.collection("USERS")\
-          .document(university)\
+          .document(canon_uni)\
           .collection("notifications")\
           .add(notif_data)
 
@@ -532,9 +693,7 @@ async def notify_payment_status(
             "fcm_response": fcm_response
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Payment notification error: {str(e)}")
-
-        return {"message": "Arrival notification sent", "fcm_response": fcm_response}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error sending arrival notification: {str(e)}")

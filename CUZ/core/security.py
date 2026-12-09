@@ -1,6 +1,7 @@
 # file: CUZ/core/security.py
 import os
 from datetime import datetime, timedelta, timezone
+from typing import Optional, Tuple
 import uuid
 import ipaddress
 import urllib.parse
@@ -108,6 +109,48 @@ ADMIN_CREDENTIALS = {
 }
 
 
+def parse_expiry_utc(value) -> Optional[datetime]:
+    """Parse an ISO timestamp string or datetime into a UTC-aware datetime."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(raw)
+        except ValueError:
+            return None
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    return None
+
+
+def is_student_premium_active(
+    student_data: Optional[dict],
+    now: Optional[datetime] = None,
+) -> Tuple[bool, Optional[datetime]]:
+    """
+    Evaluate whether a student's premium access is currently active.
+    - If an expiry timestamp is present, access is active iff now < expiry.
+    - If no expiry timestamp is present (legacy manually-activated account),
+      falls back to the stored boolean `premium` flag.
+    """
+    data = student_data or {}
+    current_time = now or datetime.now(timezone.utc)
+    if current_time.tzinfo is None:
+        current_time = current_time.replace(tzinfo=timezone.utc)
+
+    expiry_dt = parse_expiry_utc(data.get("premiumExpiresAt") or data.get("premium_expires_at"))
+    if expiry_dt is not None:
+        return current_time < expiry_dt, expiry_dt
+
+    return bool(data.get("premium", False)), None
+
+
 # ---------------------------
 # Token Creation
 # ---------------------------
@@ -115,7 +158,7 @@ def create_access_token(data: dict, expires_delta: timedelta = None):
     to_encode = data.copy()
     expire = datetime.now(timezone.utc) + (expires_delta or timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES))
     to_encode.update({"exp": expire})
-    return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+    return jwt.encode(to_encode, get_secret_key(), algorithm=ALGORITHM)
 
 
 # ---------------------------
@@ -219,14 +262,34 @@ async def get_current_user(request: Request, credentials=Depends(security)):
                 logger.warning("User not found in Firestore: %s", user_id)
                 raise HTTPException(status_code=401, detail="User not found")
 
-            data = ref.to_dict()
-            user = {
-                "email": sub,
-                "role": role,
-                "user_id": user_id,
-                "premium": data.get("premium", False),
-                "university": university,
-            }
+            data = ref.to_dict() or {}
+            if role == "student":
+                active_premium, expiry_dt = is_student_premium_active(data)
+                if expiry_dt is not None and not active_premium and data.get("premium", False):
+                    try:
+                        ref.reference.update({
+                            "premium": False,
+                            "premiumExpiredAt": datetime.now(timezone.utc).isoformat(),
+                        })
+                    except Exception:
+                        logger.debug("Non-fatal failure updating expired premium flag for %s", user_id)
+                user = {
+                    "email": sub,
+                    "role": role,
+                    "user_id": user_id,
+                    "premium": active_premium,
+                    "premium_expires_at": expiry_dt.isoformat() if expiry_dt else None,
+                    "intro_price_used": bool(data.get("intro_price_used", False)),
+                    "university": university,
+                }
+            else:
+                user = {
+                    "email": sub,
+                    "role": role,
+                    "user_id": user_id,
+                    "premium": bool(data.get("premium", False)),
+                    "university": university or "ALL",
+                }
 
         request.scope["user"] = user
         logger.debug("Authenticated user context: %s", user)
@@ -260,7 +323,14 @@ async def get_current_landlord(current_user: dict = Depends(get_current_user)):
     return current_user
 
 async def get_premium_student(current_user: dict = Depends(get_current_user)):
-    if current_user.get("role") != "student" or not current_user.get("premium", False):
+    if current_user.get("role") != "student":
+        raise HTTPException(status_code=403, detail="Premium student required")
+    if not current_user.get("premium", False):
+        if current_user.get("premium_expires_at"):
+            raise HTTPException(
+                status_code=403,
+                detail="Your KLENO premium subscription has expired. Please renew to continue.",
+            )
         raise HTTPException(status_code=403, detail="Premium student required")
     return current_user
 
@@ -272,8 +342,14 @@ async def get_student_or_admin(current_user: dict = Depends(get_current_user)):
 async def get_premium_student_or_admin(current_user: dict = Depends(get_current_user)):
     if current_user.get("role") == "admin":
         return current_user
-    if current_user.get("role") == "student" and current_user.get("premium", False):
-        return current_user
+    if current_user.get("role") == "student":
+        if current_user.get("premium", False):
+            return current_user
+        if current_user.get("premium_expires_at"):
+            raise HTTPException(
+                status_code=403,
+                detail="Your KLENO premium subscription has expired. Please renew to continue.",
+            )
     raise HTTPException(status_code=403, detail="Premium student or admin required")
 
 async def get_admin_or_landlord(current_user: dict = Depends(get_current_user)):

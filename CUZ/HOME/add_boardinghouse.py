@@ -1,33 +1,160 @@
 # file: CUZ/HOME/add_boardinghouse.py
-from fastapi import APIRouter, Depends, HTTPException, Body, Form, File, UploadFile
+import logging
+from fastapi import APIRouter, Depends, HTTPException, Body, Form, File, UploadFile, Path, Query
 from CUZ.HOME.models import BoardingHouse              # ✅ models inside CUZ/HOME
 from CUZ.core.firebase import db                       # ✅ firebase inside CUZ/core
-from CUZ.core.config import CLUSTERS                   # ✅ config inside CUZ/core
-from datetime import datetime
+from CUZ.core.config import CLUSTERS, canonical_university  # ✅ config inside CUZ/core
+from CUZ.Notification.notification import broadcast_boardinghouse_notification
+from CUZ.utils.commute import commute_for_house, detect_nearby_campuses, load_campuses, recompute_all
+from CUZ.USERS.firebase import link_boardinghouses_by_phone
+from datetime import datetime, timezone
 from firebase_admin import messaging
 from CUZ.USERS.security import get_current_admin, get_admin_or_landlord  # ✅ security inside CUZ/USERS
 import random
 import string
 from CUZ.yearbook.profile.compress import compress_to_720
-from CUZ.yearbook.profile.storage import s3_client, RAILWAY_BUCKET
+from CUZ.yearbook.profile.storage import s3_client, RAILWAY_BUCKET, BASE_URL
 import asyncio
 import aiohttp
 import tempfile
 import subprocess
 import os
-from pathlib import Path
+from pathlib import Path as FilePath
 from typing import List, Dict, Optional
 
-from fastapi import HTTPException
 from google.cloud import firestore  # if you use Firestore (you already do)
-
 import uuid
-from fastapi import Path
-
-from datetime import datetime
 from google.cloud.firestore_v1 import SERVER_TIMESTAMP
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/boardinghouse", tags=["boardinghouse"])
+
+_AVAILABILITY_ALLOWED_FIELDS = {
+    "singleroom", "price_1",
+    "sharedroom_2", "price_2",
+    "sharedroom_3", "price_3",
+    "sharedroom_4", "price_4",
+    "sharedroom_5", "price_5",
+    "sharedroom_6", "price_6",
+    "sharedroom_12", "price_12",
+    "apartment", "price_apartment",
+}
+
+_FULL_EDIT_ALLOWED_FIELDS = {
+    "name",
+    "location",
+    "region",
+    "universities",
+    "landlord_id",
+    "phone_number",
+    "description",
+    "space_description",
+    "conditions",
+    "amenities",
+    "cover_image",
+    "gallery",
+    "images",
+    "videos",
+    "voice_notes",
+    "GPS_coordinates",
+    "yango_coordinates",
+    "public_T",
+    "rating",
+    "gender_male",
+    "gender_female",
+    "gender_both",
+    "image_1",
+    "image_2",
+    "image_3",
+    "image_4",
+    "image_5",
+    "image_6",
+    "image_12",
+    "image_apartment",
+    *_AVAILABILITY_ALLOWED_FIELDS,
+}
+
+
+def _to_json_value(val):
+    if hasattr(val, "to_datetime"):
+        return val.to_datetime().isoformat()
+    if isinstance(val, datetime):
+        return val.isoformat()
+    if isinstance(val, dict):
+        return {k: _to_json_value(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_to_json_value(v) for v in val]
+    return val
+
+
+def _created_ts(raw: dict) -> float:
+    val = raw.get("created_at")
+    try:
+        dt = val.to_datetime() if hasattr(val, "to_datetime") else val
+        if isinstance(dt, datetime):
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+    except Exception:
+        pass
+    return 0.0
+
+
+def _serialize_doc(doc) -> dict:
+    raw = doc.to_dict() or {}
+    out = _to_json_value(raw)
+    out["id"] = str(doc.id or raw.get("id") or "")
+    return out
+
+
+def _normalize_universities(raw_unis, fallback_uni: Optional[str] = None) -> List[str]:
+    cleaned = []
+    for u in raw_unis or []:
+        code = canonical_university(u) if u else ""
+        if code and code != "ALL" and code not in cleaned:
+            cleaned.append(code)
+    if not cleaned and fallback_uni and str(fallback_uni).upper() != "ALL":
+        cleaned.append(canonical_university(fallback_uni))
+    return cleaned or ["UNZAM"]
+
+
+def _build_gallery_and_cover(boardinghouse: BoardingHouse) -> tuple[List[Dict], Optional[str]]:
+    gallery: List[Dict] = []
+    if boardinghouse.gallery:
+        gallery = [item.dict() for item in boardinghouse.gallery]
+    else:
+        for img in (boardinghouse.images or []):
+            gallery.append({"type": "image", "url": img, "thumbnail_url": None})
+        for v in (boardinghouse.videos or []):
+            gallery.append({"type": "video", "url": v, "thumbnail_url": None})
+    cover = boardinghouse.cover_image
+    if not cover:
+        first_img = next((g.get("url") for g in gallery if g.get("type") == "image" and g.get("url")), None)
+        cover = first_img or (boardinghouse.images[0] if boardinghouse.images else None)
+    return gallery, cover
+
+
+def _sync_home_collections(
+    bh_id: str,
+    merged_doc: dict,
+    old_universities: List[str],
+    new_universities: List[str],
+):
+    for univ in new_universities:
+        univ_ref = db.collection("HOME").document(univ)
+        if not univ_ref.get().exists:
+            univ_ref.set({
+                "created_at": SERVER_TIMESTAMP,
+                "status": "active",
+                "description": f"Auto-created HOME/{univ}",
+            })
+        univ_ref.collection("BOARDHOUSE").document(bh_id).set(merged_doc, merge=True)
+
+    removed = set(old_universities) - set(new_universities)
+    for univ in removed:
+        scoped_ref = db.collection("HOME").document(univ).collection("BOARDHOUSE").document(bh_id)
+        if scoped_ref.get().exists:
+            scoped_ref.delete()
 
 
 # ---------------------------
@@ -70,7 +197,7 @@ async def _download_to_tempfile(url: str, timeout: int = 30) -> Optional[str]:
             async with session.get(url, timeout=timeout) as resp:
                 if resp.status != 200:
                     return None
-                suffix = Path(url).suffix or ".bin"
+                suffix = FilePath(url).suffix or ".bin"
                 with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
                     content = await resp.read()
                     tmp.write(content)
@@ -126,7 +253,7 @@ async def _generate_and_upload_thumbnail(video_url: str, dest_key_prefix: str = 
             return None
 
         # Build destination path/key for storage (customize naming as needed)
-        filename = Path(video_url).stem
+        filename = FilePath(video_url).stem
         dest_key = f"{dest_key_prefix}{filename}_thumb.jpg"
 
         # Upload the thumbnail and return the public URL
@@ -177,6 +304,95 @@ async def upload_file_to_storage(local_path: str, dest_key: str) -> Optional[str
         return None
 
 
+# ---------------------------
+# LISTING READ ENDPOINTS (ADMIN & LANDLORD)
+# ---------------------------
+@router.get("/admin/list")
+async def admin_list_boardinghouses(
+    university: Optional[str] = Query(None),
+    search: Optional[str] = Query(None),
+    current_user: dict = Depends(get_current_admin),
+):
+    """List all boarding houses for the admin management portal, newest first."""
+    try:
+        docs = db.collection("BOARDINGHOUSES").stream()
+        items = []
+        uni_filter = canonical_university(university) if university and university.upper() != "ALL" else None
+        q = (search or "").strip().lower()
+
+        for doc in docs:
+            raw = doc.to_dict() or {}
+            if uni_filter:
+                doc_unis = [canonical_university(u) for u in (raw.get("universities") or []) if u]
+                if uni_filter not in doc_unis:
+                    continue
+            if q:
+                hay = f"{raw.get('name', '')} {raw.get('location', '')} {doc.id}".lower()
+                if q not in hay:
+                    continue
+            item = _serialize_doc(doc)
+            item["_sort_ts"] = _created_ts(raw)
+            items.append(item)
+
+        items.sort(key=lambda x: x.get("_sort_ts", 0.0), reverse=True)
+        for item in items:
+            item.pop("_sort_ts", None)
+        return {"data": items, "total": len(items)}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error listing boarding houses: {str(e)}")
+
+
+@router.get("/detect-campuses")
+async def detect_campuses_from_gps(
+    lat: float = Query(...),
+    lng: float = Query(...),
+    current_user: dict = Depends(get_admin_or_landlord),
+):
+    """Auto-detect nearby university campuses and cluster from GPS coordinates."""
+    return detect_nearby_campuses([lat, lng], load_campuses(db))
+
+
+@router.get("/landlord/mine")
+async def landlord_list_boardinghouses(
+    current_user: dict = Depends(get_admin_or_landlord),
+):
+    """List boarding houses belonging to the authenticated landlord (with phone-link self-heal)."""
+    try:
+        user_id = current_user.get("user_id")
+        if not user_id:
+            raise HTTPException(status_code=403, detail="Missing user identity")
+
+        def _query_mine():
+            return list(
+                db.collection("BOARDINGHOUSES")
+                .where("landlord_id", "==", user_id)
+                .stream()
+            )
+
+        docs = _query_mine()
+        if not docs and current_user.get("role") == "landlord":
+            ll_snap = db.collection("LANDLORDS").document(user_id).get()
+            if ll_snap.exists:
+                phone = (ll_snap.to_dict() or {}).get("phone_number") or ""
+                if phone and link_boardinghouses_by_phone(user_id, phone):
+                    docs = _query_mine()
+
+        items = []
+        for doc in docs:
+            raw = doc.to_dict() or {}
+            item = _serialize_doc(doc)
+            item["_sort_ts"] = _created_ts(raw)
+            items.append(item)
+        items.sort(key=lambda x: x.get("_sort_ts", 0.0), reverse=True)
+        for item in items:
+            item.pop("_sort_ts", None)
+        return {"data": items, "total": len(items)}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error fetching landlord boarding houses: {str(e)}")
+
+
 # ---------------- Updated endpoint ----------------
 @router.post("/admin/assign_boardinghouse")
 async def assign_boardinghouse(
@@ -185,61 +401,62 @@ async def assign_boardinghouse(
 ):
     try:
         landlord_name = boardinghouse.name
-        universities = getattr(boardinghouse, "universities", [current_user.get("university")])
+        universities = _normalize_universities(
+            getattr(boardinghouse, "universities", None),
+            fallback_uni=current_user.get("university"),
+        )
+        landlord_id = boardinghouse.landlord_id or current_user.get("user_id") or "adminL-id"
         bh_id = generate_boardinghouse_id(landlord_name)
 
-        # ✅ Trust frontend gallery directly
-        gallery: List[Dict] = []
-        if boardinghouse.gallery:
-            # Convert Pydantic MediaItem objects to dicts
-            gallery = [item.dict() for item in boardinghouse.gallery]
-        else:
-            # Fallback: build gallery from images/videos if no structured gallery provided
-            for img in (boardinghouse.images or []):
-                gallery.append({"type": "image", "url": img, "thumbnail_url": None})
-            for v in (boardinghouse.videos or []):
-                gallery.append({"type": "video", "url": v, "thumbnail_url": None})
+        gallery, cover_image = _build_gallery_and_cover(boardinghouse)
 
         # Prepare data for storage
         boardinghouse_data = boardinghouse.dict(exclude_unset=True)
         boardinghouse_data.update({
             "id": bh_id,
+            "landlord_id": landlord_id,
+            "universities": universities,
             "created_at": SERVER_TIMESTAMP,
-            "gallery": gallery,  # ✅ preserve frontend thumbnails
+            "gallery": gallery,
             "space_description": boardinghouse.space_description or "Kleno will update you when number of space is available.",
             "conditions": boardinghouse.conditions or None,
             "public_T": boardinghouse.public_T or None,
             "rating": boardinghouse.rating,
-            "gender_male": boardinghouse.gender_male,
-            "gender_female": boardinghouse.gender_female,
-            "gender_both": boardinghouse.gender_both,
+            "gender_male": bool(boardinghouse.gender_male),
+            "gender_female": bool(boardinghouse.gender_female),
+            "gender_both": bool(boardinghouse.gender_both),
             "GPS_coordinates": boardinghouse.GPS_coordinates or None,
-            "yango_coordinates": boardinghouse.yango_coordinates or None,
-            "cover_image": boardinghouse.cover_image or None,
+            "yango_coordinates": boardinghouse.yango_coordinates or boardinghouse.GPS_coordinates or None,
+            "region": boardinghouse.region.lower().strip() if boardinghouse.region else None,
+            "cover_image": cover_image,
             "phone_number": boardinghouse.phone_number or None,
         })
 
+        commute = commute_for_house(boardinghouse_data, load_campuses(db))
+        if commute:
+            boardinghouse_data["commute"] = commute
+
         # Save under each university's HOME collection
-        for univ in universities:
-            univ_ref = db.collection("HOME").document(univ)
-            if not univ_ref.get().exists:
-                univ_ref.set({
-                    "created_at": SERVER_TIMESTAMP,
-                    "status": "active",
-                    "description": f"Auto-created HOME/{univ}"
-                })
-            univ_ref.collection("BOARDHOUSE").document(bh_id).set(boardinghouse_data)
+        _sync_home_collections(bh_id, boardinghouse_data, [], universities)
 
         # Save globally
-        db.collection("BOARDINGHOUSES").document(bh_id).set({
-            **boardinghouse_data,
-            "universities": universities
-        })
+        db.collection("BOARDINGHOUSES").document(bh_id).set(boardinghouse_data)
+
+        notify_result = broadcast_boardinghouse_notification(
+            universities,
+            house_id=bh_id,
+            house_name=landlord_name,
+            title="New Boarding House Listed",
+            body=f"{landlord_name} is now available on KLENO.",
+            detail_url=f"/home/boardinghouse/{bh_id}",
+            expand_cluster=True,
+        )
 
         return {
             "message": "✅ Boarding house assigned successfully",
             "boardinghouse_id": bh_id,
             "stored_in": [f"HOME/{u}/BOARDHOUSE" for u in universities] + ["BOARDINGHOUSES (global)"],
+            "notified_universities": notify_result["notified_universities"],
         }
 
     except Exception as e:
@@ -257,139 +474,68 @@ async def admin_update_boardinghouse(
     Admin can update any boarding house listing.
 
     - Updates global BOARDINGHOUSES collection
-    - Updates all HOME/{university}/BOARDHOUSE copies
+    - Updates all HOME/{university}/BOARDHOUSE copies (including added/removed universities)
     - Sends boarding house update notifications
     """
 
     try:
-
-        # ----------------------------
-        # Fetch boarding house
-        # ----------------------------
         bh_ref = db.collection("BOARDINGHOUSES").document(id)
         bh_doc = bh_ref.get()
 
         if not bh_doc.exists:
             raise HTTPException(status_code=404, detail="Boarding house not found")
 
-        data = bh_doc.to_dict()
+        data = bh_doc.to_dict() or {}
+        old_universities = list(data.get("universities") or [])
 
-        # ----------------------------
-        # Allowed fields
-        # ----------------------------
-        allowed_fields = {
-            "name",
-            "description",
-            "gallery",
-            "cover_image",
-            "space_description",
-            "conditions",
-            "phone_number",
-            "GPS_coordinates",
-            "yango_coordinates",
-            "public_T",
-            "rating",
-            "gender_male",
-            "gender_female",
-            "gender_both",
-            "sharedroom_4", "price_4",
-            "sharedroom_3", "price_3",
-            "sharedroom_2", "price_2",
-            "singleroom", "price_1"
-        }
-
-        update_data = {k: v for k, v in updates.items() if k in allowed_fields}
-
+        update_data = {k: v for k, v in updates.items() if k in _FULL_EDIT_ALLOWED_FIELDS}
         if not update_data:
             raise HTTPException(status_code=400, detail="No valid fields to update")
 
+        if "region" in update_data and isinstance(update_data["region"], str):
+            update_data["region"] = update_data["region"].strip().lower() or None
+
+        if "universities" in update_data:
+            update_data["universities"] = _normalize_universities(update_data["universities"], fallback_uni="UNZAM")
+
+        merged = {**data, **update_data}
+        if "GPS_coordinates" in update_data or "yango_coordinates" in update_data:
+            commute = commute_for_house(merged, load_campuses(db))
+            if commute:
+                update_data["commute"] = commute
+                merged["commute"] = commute
+
+        notify_updates = dict(update_data)
         update_data["updated_at"] = SERVER_TIMESTAMP
+        merged["updated_at"] = SERVER_TIMESTAMP
 
-        # ----------------------------
         # Update global document
-        # ----------------------------
-        bh_ref.update(update_data)
+        bh_ref.set(update_data, merge=True)
 
-        # ----------------------------
         # Sync university collections
-        # ----------------------------
-        universities = data.get("universities", [])
+        new_universities = list(update_data.get("universities") or old_universities)
+        _sync_home_collections(id, merged, old_universities, new_universities)
 
-        for univ in universities:
-            db.collection("HOME") \
-              .document(univ) \
-              .collection("BOARDHOUSE") \
-              .document(id) \
-              .update(update_data)
-
-        # ----------------------------
-        # Notification
-        # ----------------------------
-        bh_name = data.get("name", "A boarding house")
-
-        title = "Boarding House Updated"
-        body = f"{bh_name} has new updates available."
-
-        detail_url = f"/home/boardinghouse/{id}"
-
-        for univ in universities:
-
-            premium_topic = f"boardinghouse_{univ}_premium"
-            generic_topic = f"boardinghouse_{univ}_generic"
-
-            # Premium push
-            premium_msg = messaging.Message(
-                notification=messaging.Notification(
-                    title=title,
-                    body=body
-                ),
-                topic=premium_topic,
-                data={
-                    "boardinghouse_id": id,
-                    "detail_url": detail_url
-                }
-            )
-            messaging.send(premium_msg)
-
-            # Generic push
-            generic_msg = messaging.Message(
-                notification=messaging.Notification(
-                    title="Boarding House Update",
-                    body="A boarding house near you has been updated."
-                ),
-                topic=generic_topic,
-                data={"boardinghouse_id": id}
-            )
-            messaging.send(generic_msg)
-
-        # ----------------------------
-        # Store notification record
-        # ----------------------------
-        notif_data = {
-            "title": title,
-            "body": body,
-            "category": "boardinghouse",
-            "boardinghouse_id": id,
-            "detail_url": detail_url,
-            "timestamp": datetime.utcnow(),
-            "read_by": []
-        }
-
-        for univ in universities:
-            db.collection("USERS") \
-              .document(univ) \
-              .collection("notifications") \
-              .add(notif_data)
+        bh_name = merged.get("name", "A boarding house")
+        broadcast_boardinghouse_notification(
+            new_universities or ["UNZAM"],
+            house_id=id,
+            house_name=bh_name,
+            title="Boarding House Updated",
+            body=f"{bh_name} has new updates available.",
+            updates=notify_updates,
+            detail_url=f"/home/boardinghouse/{id}",
+            expand_cluster=True,
+        )
 
         return {
             "message": "Admin updated boarding house successfully",
             "boardinghouse_id": id,
-            "updated_fields": list(update_data.keys())
+            "updated_fields": list(notify_updates.keys()),
         }
 
-    except HTTPException as e:
-        raise e
-
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(
             status_code=500,
@@ -408,60 +554,96 @@ async def create_boardinghouse(
     """
     Landlord creates a boarding house listing.
     - Stores globally and under each university HOME collection.
-    - Accepts multiple images (slider/gallery).
-    - Broadcasts to landlords_{university} channel.
+    - Computes walking commute and preserves structured gallery.
+    - Broadcasts to landlords_{university} and cluster student channels.
     """
     try:
         landlord_id = current_user.get("user_id")
         if current_user.get("role") not in ["landlord", "admin"]:
             raise HTTPException(status_code=403, detail="Only landlords or admins can create boarding houses")
 
-        universities = getattr(boardinghouse, "universities", [current_user.get("university")])
-        boardinghouse_data = boardinghouse.dict(exclude_unset=True)
+        campuses = load_campuses(db)
+        detected = None
+        if boardinghouse.GPS_coordinates and (
+            current_user.get("role") == "landlord" or not boardinghouse.universities
+        ):
+            detected = detect_nearby_campuses(boardinghouse.GPS_coordinates, campuses)
+            universities = detected["universities"]
+        else:
+            universities = _normalize_universities(
+                getattr(boardinghouse, "universities", None),
+                fallback_uni=current_user.get("university"),
+            )
 
         bh_id = generate_boardinghouse_id(boardinghouse.name)
+        gallery, cover_image = _build_gallery_and_cover(boardinghouse)
+
+        boardinghouse_data = boardinghouse.dict(exclude_unset=True)
         boardinghouse_data.update({
             "id": bh_id,
             "landlord_id": landlord_id,
-            "created_at": datetime.utcnow()
+            "universities": universities,
+            "created_at": SERVER_TIMESTAMP,
+            "gallery": gallery,
+            "space_description": boardinghouse.space_description or "Kleno will update you when number of space is available.",
+            "conditions": boardinghouse.conditions or None,
+            "public_T": boardinghouse.public_T or None,
+            "rating": boardinghouse.rating,
+            "gender_male": bool(boardinghouse.gender_male),
+            "gender_female": bool(boardinghouse.gender_female),
+            "gender_both": bool(boardinghouse.gender_both),
+            "GPS_coordinates": boardinghouse.GPS_coordinates or None,
+            "yango_coordinates": boardinghouse.yango_coordinates or boardinghouse.GPS_coordinates or None,
+            "region": boardinghouse.region.lower().strip() if boardinghouse.region else None,
+            "cover_image": cover_image,
+            "phone_number": boardinghouse.phone_number or None,
         })
 
-        # Save under each university HOME collection
-        for univ in universities:
-            univ_ref = db.collection("HOME").document(univ)
-            if not univ_ref.get().exists:
-                univ_ref.set({
-                    "created_at": datetime.utcnow(),
-                    "status": "active",
-                    "description": f"Auto-created HOME/{univ}"
-                })
-            univ_ref.collection("BOARDHOUSE").document(bh_id).set(boardinghouse_data)
+        commute = (detected["commute"] if detected else None) or commute_for_house(boardinghouse_data, campuses)
+        if commute:
+            boardinghouse_data["commute"] = commute
 
-        # Save globally
-        db.collection("BOARDINGHOUSES").document(bh_id).set({
-            **boardinghouse_data,
-            "universities": universities
-        })
+        # Save under each university HOME collection + globally
+        _sync_home_collections(bh_id, boardinghouse_data, [], universities)
+        db.collection("BOARDINGHOUSES").document(bh_id).set(boardinghouse_data)
 
         # Broadcast to landlords channel
+        photo_count = len(gallery or boardinghouse.images or [])
         for univ in universities:
-            topic = f"landlords_{univ}"
-            message = messaging.Message(
-                notification=messaging.Notification(
-                    title="New Boarding House Added",
-                    body=f"{boardinghouse.name} has been listed with {len(boardinghouse.images)} photos."
-                ),
-                topic=topic,
-                data={"boardinghouse_id": bh_id}
-            )
-            messaging.send(message)
+            try:
+                topic = f"landlords_{canonical_university(univ)}"
+                message = messaging.Message(
+                    notification=messaging.Notification(
+                        title="New Boarding House Added",
+                        body=f"{boardinghouse.name} has been listed with {photo_count} photos."
+                    ),
+                    topic=topic,
+                    data={"boardinghouse_id": bh_id}
+                )
+                messaging.send(message)
+            except Exception:
+                pass
+
+        # Broadcast to students across cluster universities
+        notify_result = broadcast_boardinghouse_notification(
+            universities,
+            house_id=bh_id,
+            house_name=boardinghouse.name,
+            title="New Boarding House Listed",
+            body=f"{boardinghouse.name} is now available on KLENO.",
+            detail_url=f"/home/boardinghouse/{bh_id}",
+            expand_cluster=True,
+        )
 
         return {
             "message": "✅ Boarding house created successfully",
             "boardinghouse_id": bh_id,
             "stored_in": [f"HOME/{u}/BOARDHOUSE" for u in universities] + ["BOARDINGHOUSES (global)"],
+            "notified_universities": notify_result["notified_universities"],
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error creating boarding house: {str(e)}")
 
@@ -469,156 +651,94 @@ async def create_boardinghouse(
 @router.patch("/landlord/update/{id}")
 async def update_boardinghouse(
     id: str,
-    university: str = Body(...),
+    university: Optional[str] = Body(None),
     updates: dict = Body(...),
     current_user: dict = Depends(get_admin_or_landlord)
 ):
     """
-    Full boarding house update endpoint.
-
-    - Updates boarding house details
-    - Syncs global + university collections
-    - Sends notifications to students
+    Full boarding house update endpoint for landlords (or admin).
     """
 
     try:
-
-        # ----------------------------
-        # Validate ownership
-        # ----------------------------
-        if university != current_user.get("university") and current_user.get("role") != "admin":
+        user_uni = current_user.get("university")
+        if (
+            university
+            and user_uni
+            and str(user_uni).upper() != "ALL"
+            and university != user_uni
+            and current_user.get("role") != "admin"
+        ):
             raise HTTPException(status_code=403, detail="University mismatch")
 
         landlord_id = current_user.get("user_id")
-
         bh_ref = db.collection("BOARDINGHOUSES").document(id)
         bh_doc = bh_ref.get()
 
         if not bh_doc.exists:
             raise HTTPException(status_code=404, detail="Boarding house not found")
 
-        data = bh_doc.to_dict()
-
+        data = bh_doc.to_dict() or {}
         if data.get("landlord_id") != landlord_id and current_user.get("role") != "admin":
             raise HTTPException(status_code=403, detail="You cannot update this boarding house")
 
-        # ----------------------------
-        # Allowed fields
-        # ----------------------------
-        allowed_fields = {
-            "name",
-            "description",
-            "gallery",
-            "cover_image",
-            "space_description",
-            "conditions",
-            "phone_number",
-            "GPS_coordinates",
-            "yango_coordinates",
-            "public_T",
-            "gender_male",
-            "gender_female",
-            "gender_both",
-            "sharedroom_4", "price_4",
-            "sharedroom_3", "price_3",
-            "sharedroom_2", "price_2",
-            "singleroom", "price_1"
-        }
-
-        update_data = {k: v for k, v in updates.items() if k in allowed_fields}
-
+        landlord_allowed = _FULL_EDIT_ALLOWED_FIELDS - {"landlord_id", "rating"}
+        update_data = {k: v for k, v in updates.items() if k in landlord_allowed}
         if not update_data:
             raise HTTPException(status_code=400, detail="No valid fields provided")
 
+        if "region" in update_data and isinstance(update_data["region"], str):
+            update_data["region"] = update_data["region"].strip().lower() or None
+
+        old_universities = list(data.get("universities") or [])
+        if "universities" in update_data:
+            update_data["universities"] = _normalize_universities(update_data["universities"], fallback_uni="UNZAM")
+
+        merged = {**data, **update_data}
+        if "GPS_coordinates" in update_data or "yango_coordinates" in update_data:
+            campuses = load_campuses(db)
+            gps_val = update_data.get("GPS_coordinates")
+            if gps_val and current_user.get("role") == "landlord" and "universities" not in update_data:
+                detected = detect_nearby_campuses(gps_val, campuses)
+                update_data["universities"] = detected["universities"]
+                merged["universities"] = detected["universities"]
+                if detected.get("commute"):
+                    update_data["commute"] = detected["commute"]
+                    merged["commute"] = detected["commute"]
+            else:
+                commute = commute_for_house(merged, campuses)
+                if commute:
+                    update_data["commute"] = commute
+                    merged["commute"] = commute
+
+        notify_updates = dict(update_data)
         update_data["updated_at"] = SERVER_TIMESTAMP
+        merged["updated_at"] = SERVER_TIMESTAMP
 
-        # ----------------------------
-        # Update global document
-        # ----------------------------
-        bh_ref.update(update_data)
+        bh_ref.set(update_data, merge=True)
 
-        # ----------------------------
-        # Update university copies
-        # ----------------------------
-        universities = data.get("universities", [])
+        new_universities = list(update_data.get("universities") or old_universities)
+        _sync_home_collections(id, merged, old_universities, new_universities)
 
-        for univ in universities:
-            db.collection("HOME").document(univ)\
-                .collection("BOARDHOUSE")\
-                .document(id)\
-                .update(update_data)
-
-        # ----------------------------
-        # Notification logic
-        # ----------------------------
-        bh_name = data.get("name", "A boarding house")
-
-        title = "Boarding House Updated"
-        body = f"{bh_name} has new updates. Tap to view."
-
-        detail_url = f"/home/boardinghouse/{id}"
-
-        for univ in universities:
-
-            premium_topic = f"boardinghouse_{univ}_premium"
-            generic_topic = f"boardinghouse_{univ}_generic"
-
-            # Premium users
-            premium_msg = messaging.Message(
-                notification=messaging.Notification(
-                    title=title,
-                    body=body
-                ),
-                topic=premium_topic,
-                data={
-                    "boardinghouse_id": id,
-                    "detail_url": detail_url
-                }
-            )
-
-            messaging.send(premium_msg)
-
-            # Generic users
-            generic_msg = messaging.Message(
-                notification=messaging.Notification(
-                    title="Boarding House Update",
-                    body="A boarding house near you has new updates."
-                ),
-                topic=generic_topic,
-                data={
-                    "boardinghouse_id": id
-                }
-            )
-
-            messaging.send(generic_msg)
-
-        # ----------------------------
-        # Store notification record
-        # ----------------------------
-        notif_data = {
-            "title": title,
-            "body": body,
-            "category": "boardinghouse",
-            "boardinghouse_id": id,
-            "detail_url": detail_url,
-            "timestamp": datetime.utcnow(),
-            "read_by": []
-        }
-
-        for univ in universities:
-            db.collection("USERS")\
-                .document(univ)\
-                .collection("notifications")\
-                .add(notif_data)
+        bh_name = merged.get("name", "A boarding house")
+        broadcast_boardinghouse_notification(
+            new_universities or ([university] if university else ["UNZAM"]),
+            house_id=id,
+            house_name=bh_name,
+            title="Boarding House Updated",
+            body=f"{bh_name} has new updates. Tap to view.",
+            updates=notify_updates,
+            detail_url=f"/home/boardinghouse/{id}",
+            expand_cluster=True,
+        )
 
         return {
             "message": "Boarding house updated successfully",
             "boardinghouse_id": id,
-            "updated_fields": list(update_data.keys())
+            "updated_fields": list(notify_updates.keys()),
         }
 
-    except HTTPException as e:
-        raise e
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Update failed: {str(e)}")
 
@@ -629,132 +749,103 @@ async def update_boardinghouse(
 @router.patch("/landlord/update_availability/{id}")
 async def update_availability(
     id: str,
-    university: str,
+    university: Optional[str] = Query(None),
     updates: dict = Body(...),
     current_user: dict = Depends(get_admin_or_landlord)
 ):
     """
-    Landlord updates availability of a boarding house and notifies students.
-    - Updates global BOARDINGHOUSES document and all university references.
-    - Sends notifications across all universities the boarding house serves.
+    Landlord (or admin) updates availability/prices of a boarding house and notifies students.
     """
-    # ✅ Identity check
-    if university != current_user.get("university") and current_user.get("role") != "admin":
+    user_uni = current_user.get("university")
+    if (
+        university
+        and user_uni
+        and str(user_uni).upper() != "ALL"
+        and university != user_uni
+        and current_user.get("role") != "admin"
+    ):
         raise HTTPException(status_code=403, detail="University mismatch")
 
     try:
-        # ✅ Fetch global boarding house doc
         boardinghouse_ref = db.collection("BOARDINGHOUSES").document(id)
         boardinghouse_doc = boardinghouse_ref.get()
         if not boardinghouse_doc.exists:
             raise HTTPException(status_code=404, detail="Boarding house not found")
 
-        data = boardinghouse_doc.to_dict()
+        data = boardinghouse_doc.to_dict() or {}
         landlord_id = current_user.get("user_id")
 
-        # ✅ Ownership check
         if data.get("landlord_id") != landlord_id and current_user.get("role") != "admin":
             raise HTTPException(status_code=403, detail="You do not have permission to update this boarding house")
 
-        # ✅ Allowed fields
-        allowed_fields = {
-            "sharedroom_4", "price_4",
-            "sharedroom_3", "price_3",
-            "sharedroom_2", "price_2",
-            "singleroom", "price_1"
-        }
-        update_data = {key: value for key, value in updates.items() if key in allowed_fields}
+        update_data = {key: value for key, value in updates.items() if key in _AVAILABILITY_ALLOWED_FIELDS}
         if not update_data:
             raise HTTPException(status_code=400, detail="No valid fields to update")
 
-        # ✅ Update global + university references
-        boardinghouse_ref.update(update_data)
-        universities = data.get("universities", [])
-        for univ in universities:
-            db.collection("HOME").document(univ).collection("BOARDHOUSE").document(id).update(update_data)
+        notify_updates = dict(update_data)
+        update_data["updated_at"] = SERVER_TIMESTAMP
 
-        # ✅ Build notification
+        boardinghouse_ref.set(update_data, merge=True)
+        universities = list(data.get("universities") or [])
+        for univ in universities:
+            db.collection("HOME").document(univ).collection("BOARDHOUSE").document(id).set(update_data, merge=True)
+
         bh_name = data.get("name", "A boarding house")
-        detail_url = f"/home/boardinghouse/{id}"
-        title = "New Availability"
-        body = f"{bh_name} has updated room availability."
-
-        premium_topic = f"boardinghouse_{university}_premium"
-        generic_topic = f"boardinghouse_{university}_generic"
-
-        # ✅ Send premium notification
-        premium_msg = messaging.Message(
-            notification=messaging.Notification(title=title, body=body),
-            topic=premium_topic,
-            data={"boardinghouse_id": id, "detail_url": detail_url}
+        notify_result = broadcast_boardinghouse_notification(
+            universities or ([university] if university else ["UNZAM"]),
+            house_id=id,
+            house_name=bh_name,
+            title="New Availability",
+            body=f"{bh_name} has updated room availability.",
+            updates=notify_updates,
+            detail_url=f"/home/boardinghouse/{id}",
+            expand_cluster=True,
         )
-        messaging.send(premium_msg)
 
-        # ✅ Send generic notification
-        generic_msg = messaging.Message(
-            notification=messaging.Notification(
-                title="New Availability",
-                body="A boarding house near you has an opening."
-            ),
-            topic=generic_topic,
-            data={"boardinghouse_id": id}
-        )
-        messaging.send(generic_msg)
-
-        # ✅ Store notification in Firestore
-        notif_data = {
-            "title": title,
-            "body": body,
-            "category": "boardinghouse",
-            "boardinghouse_id": id,
-            "detail_url": detail_url,
-            "timestamp": datetime.utcnow(),
-            "read_by": []
+        return {
+            "message": f"Availability updated for boarding house {id}",
+            "notified_universities": notify_result["notified_universities"],
         }
-        for univ in universities:
-            db.collection("USERS").document(univ).collection("notifications").add(notif_data)
 
-        return {"message": f"Availability updated for boarding house {id}"}
-
-    except HTTPException as e:
-        raise e
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error updating availability: {str(e)}")
-
-
-
-
-
 
 
 @router.delete("/admin/delete/{id}", response_model=dict)
 async def delete_boardinghouse(
     id: str = Path(..., description="Boarding house ID to delete"),
-    university: str = Body(..., embed=True, description="University to delete from"),
+    university: Optional[str] = Body(None, embed=True, description="Optional university to delete from"),
     current_user: dict = Depends(get_current_admin)
 ):
     """
-    Permanently delete a boarding house from both global and university collections.
+    Permanently delete a boarding house from both global and all university collections.
     Admin-only access.
     """
     try:
-        # Check if the boarding house exists globally
         global_ref = db.collection("BOARDINGHOUSES").document(id)
         global_doc = global_ref.get()
         if not global_doc.exists:
             raise HTTPException(status_code=404, detail="Boarding house not found")
 
-        # Delete from global
+        raw = global_doc.to_dict() or {}
+        target_unis = list(raw.get("universities") or [])
+        if university and university not in target_unis:
+            target_unis.append(university)
+
         global_ref.delete()
 
-        # Delete from university-scoped collection
-        scoped_ref = db.collection("HOME").document(university).collection("BOARDHOUSE").document(id)
-        if scoped_ref.get().exists:
-            scoped_ref.delete()
+        deleted_from = ["BOARDINGHOUSES"]
+        for univ in target_unis:
+            scoped_ref = db.collection("HOME").document(univ).collection("BOARDHOUSE").document(id)
+            if scoped_ref.get().exists:
+                scoped_ref.delete()
+                deleted_from.append(f"HOME/{univ}/BOARDHOUSE")
 
         return {
             "message": f"🗑️ Boarding house {id} deleted successfully",
-            "deleted_from": [f"BOARDINGHOUSES", f"HOME/{university}/BOARDHOUSE"]
+            "deleted_from": deleted_from,
         }
 
     except HTTPException:
@@ -765,34 +856,29 @@ async def delete_boardinghouse(
 
 @router.post("/upload")
 async def upload_media(
-    university: str = Form(...),
+    university: str = Form("ALL"),
     student_id: str = Form(None),
     file: UploadFile = File(...),
-    current_user: dict = Depends(get_current_admin),
+    current_user: dict = Depends(get_admin_or_landlord),
 ):
     try:
-        # ✅ LAZY IMPORT (BREAKS CIRCULAR IMPORT)
         from CUZ.yearbook.profile.storage import upload_file_bytes
 
         contents = await file.read()
-
         if not contents:
             raise HTTPException(status_code=400, detail="Empty file upload")
 
         content_type = file.content_type or "application/octet-stream"
-
-        # Compress if it's an image
         if content_type.startswith("image/"):
             contents = compress_to_720(contents)
 
         sid = student_id or current_user.get("user_id") or "admin"
-
-        # Generate a clean, unique key
+        uni_segment = (university or "ALL").strip() or "ALL"
         unique_id = uuid.uuid4()
-        clean_filename = file.filename.replace(" ", "_")
-        key = f"{university}/{sid}/{unique_id}_{clean_filename}"
+        original_name = file.filename or "upload.bin"
+        clean_filename = original_name.replace(" ", "_")
+        key = f"{uni_segment}/{sid}/{unique_id}_{clean_filename}"
 
-        # The storage function now returns a permanent public URL
         url = upload_file_bytes(
             key=key,
             file_bytes=contents,
@@ -801,14 +887,23 @@ async def upload_media(
 
         return {
             "url": url,
-            "filename": file.filename,
+            "filename": original_name,
             "content_type": content_type,
             "uploaded_at": datetime.utcnow().isoformat(),
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Upload error: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Upload failed: {str(e)}")
+
+
+@router.post("/admin/recompute-commute")
+async def admin_recompute_commute(current_user: dict = Depends(get_current_admin)):
+    """Backfill pre-computed walking commute metrics on all boarding house documents."""
+    stats = recompute_all(db)
+    return {"status": "ok", **stats}
 
 
 

@@ -2,6 +2,7 @@ import os
 import logging
 import boto3
 from botocore.client import Config
+from CUZ.core.local_storage import LocalStorageClient
 
 logger = logging.getLogger("core.storage")
 logger.setLevel(logging.INFO)
@@ -16,18 +17,18 @@ RAILWAY_SECRET_KEY = os.getenv("RAILWAY_SECRET_KEY")
 # Example: https://your-app-name.up.railway.app
 BASE_URL = os.getenv("BASE_URL", "").rstrip("/")
 
-if not all([RAILWAY_BUCKET, RAILWAY_ENDPOINT, RAILWAY_ACCESS_KEY, RAILWAY_SECRET_KEY]):
-    raise RuntimeError("❌ Missing Railway storage environment variables")
-
-# S3 client
-s3_client = boto3.client(
-    "s3",
-    endpoint_url=RAILWAY_ENDPOINT,
-    aws_access_key_id=RAILWAY_ACCESS_KEY,
-    aws_secret_access_key=RAILWAY_SECRET_KEY,
-    config=Config(signature_version="s3v4"),
-    region_name="us-east-1",
-)
+if all([RAILWAY_ENDPOINT, RAILWAY_ACCESS_KEY, RAILWAY_SECRET_KEY]):
+    s3_client = boto3.client(
+        "s3",
+        endpoint_url=RAILWAY_ENDPOINT,
+        aws_access_key_id=RAILWAY_ACCESS_KEY,
+        aws_secret_access_key=RAILWAY_SECRET_KEY,
+        config=Config(signature_version="s3v4"),
+        region_name="us-east-1",
+    )
+else:
+    RAILWAY_BUCKET = RAILWAY_BUCKET or "local"
+    s3_client = LocalStorageClient(os.getenv("LOCAL_STORAGE_DIR", "./local_storage"))
 
 def upload_file_bytes(
     key: str,

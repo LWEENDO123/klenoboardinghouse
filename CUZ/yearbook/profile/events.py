@@ -4,10 +4,13 @@ from datetime import datetime
 import random
 
 # ✅ Routers inside CUZ
-from CUZ.routers.region_router import recalculate_origin
+from CUZ.routers.region_router import build_yango_link_bundle, recalculate_origin
+from CUZ.utils.token_utils import build_opaque_yango_response
 
 # ✅ Core modules inside CUZ/core
 from CUZ.core.firebase import db
+from CUZ.core.config import CLUSTERS, canonical_university
+from CUZ.Notification.notification import broadcast_event_notification
 from firebase_admin import messaging
 from CUZ.core.security import get_student_or_admin, get_student_union_or_higher
 
@@ -52,49 +55,34 @@ async def create_event(
         event_data["created_by"] = current_user["user_id"]
         event_data["scope"] = scope
 
+        canon_uni = canonical_university(university)
+
         # ✅ Scoped storage
-        db.collection("Yearbook").document("profile").collection("events").document(university).collection("events").document(event_id).set(event_data)
+        db.collection("Yearbook").document("profile").collection("events").document(canon_uni).collection("events").document(event_id).set(event_data)
 
         # ✅ Global replication if needed
-        if scope in ["global", "union"]:
-            from core.config import CLUSTERS
-            if university in CLUSTERS:
-                for uni in CLUSTERS[university]:
-                    db.collection("Yearbook").document("profile").collection("events").document(uni).collection("events").document(event_id).set(event_data)
+        is_cluster_scope = scope in ["global", "union"]
+        if is_cluster_scope and canon_uni in CLUSTERS:
+            for uni in CLUSTERS[canon_uni]:
+                db.collection("Yearbook").document("profile").collection("events").document(uni).collection("events").document(event_id).set(event_data)
 
-        # ✅ Notification payload
-        notif_data = {
-            "title": f"New Event: {event.title}",
-            "body": f"{event.title} scheduled on {event.date} at {event.time}",
-            "category": "university",
-            "event_id": event_id,
-            "image_url": event.image_url,
-            "video_url": event.video_url,
-            "timestamp": datetime.utcnow(),
-            "read_by": []
-        }
-        db.collection("USERS").document(university).collection("notifications").add(notif_data)
-
-        # ✅ FCM broadcast
-        try:
-            message = messaging.Message(
-                notification=messaging.Notification(
-                    title=notif_data["title"],
-                    body=notif_data["body"]
-                ),
-                topic=f"university_{university}",
-                data={"event_id": event_id}
-            )
-            fcm_response = messaging.send(message)
-        except Exception as e:
-            print(f"Notification error: {e}")
-            fcm_response = None
+        # ✅ Notification broadcast (cluster-wide for global/union, single campus for scoped)
+        notify_result = broadcast_event_notification(
+            canon_uni,
+            event_id=event_id,
+            title=f"New Event: {event.title}",
+            body=f"{event.title} scheduled on {event.date} at {event.time}",
+            image_url=event.image_url,
+            video_url=event.video_url,
+            expand_cluster=is_cluster_scope,
+        )
 
         return {
             "message": f"✅ {scope.capitalize()} event created",
             "event_id": event_id,
             "data": event_data,
-            "fcm_response": fcm_response
+            "notified_universities": notify_result["notified_universities"],
+            "fcm_response": notify_result["fcm"].get(canon_uni),
         }
 
     except Exception as e:
@@ -449,6 +437,7 @@ async def get_event_yango_directions(
     student_id: str,
     current_lat: float = Query(...),
     current_lon: float = Query(...),
+    secure: bool = Query(False),
     region: Optional[str] = Query(None, description="Optional region hub for recalculation"),
     current_user: dict = Depends(get_student_or_admin)
 ):
@@ -479,21 +468,18 @@ async def get_event_yango_directions(
     # ✅ Use shared recalculation logic
     new_lat, new_lon = recalculate_origin(current_lat, current_lon, region)
 
-    browser_link = (
-        f"https://yango.com/en_int/order/"
-        f"?gfrom={new_lat},{new_lon}"
-        f"&gto={yango_coordinates[0]},{yango_coordinates[1]}"
-        f"&tariff=econom&lang=en"
-    )
-    deep_link = (
-        f"yango://route?"
-        f"start-lat={new_lat}&start-lon={new_lon}"
-        f"&end-lat={yango_coordinates[0]}&end-lon={yango_coordinates[1]}"
+    links = build_yango_link_bundle(
+        end_lat=yango_coordinates[0],
+        end_lon=yango_coordinates[1],
+        start_lat=new_lat,
+        start_lon=new_lon,
     )
 
+    if secure:
+        return build_opaque_yango_response(links)
+
     return {
-        "browser_link": browser_link,
-        "deep_link": deep_link,
+        **links,
         "service": "yango",
         "adjusted_origin": [new_lat, new_lon],
         "region": region or "none"

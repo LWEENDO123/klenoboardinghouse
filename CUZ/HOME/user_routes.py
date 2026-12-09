@@ -1,8 +1,9 @@
 # CUZ/HOME/user_routes.py
 import logging
 import math
+import re
 from typing import Optional, List
-from datetime import datetime
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Query, Depends, HTTPException
 from CUZ.yearbook.profile.storage import s3_client, RAILWAY_BUCKET 
@@ -12,11 +13,13 @@ from CUZ.yearbook.profile.storage import s3_client, RAILWAY_BUCKET
 
 
 from CUZ.USERS.firebase import db
+from CUZ.core.config import expand_university_aliases
 from CUZ.HOME.models import BoardingHouseHomepage, BoardingHouseSummary
 from CUZ.HOME.security import get_current_user, get_premium_student
 from CUZ.USERS.security import get_admin_or_landlord
-from CUZ.routers.region_router import get_boardinghouse_coords, resolve_region_offset
-from CUZ.utils.token_utils import generate_location_token, decode_location_token
+from CUZ.routers.region_router import build_yango_link, build_yango_link_bundle, get_boardinghouse_coords, resolve_region_offset
+from CUZ.utils.commute import commute_for_house, pick_campus
+from CUZ.utils.token_utils import build_opaque_yango_response, generate_location_token, decode_location_token
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/home", tags=["HOME"])
@@ -63,38 +66,6 @@ def normalize_media_url(url: str) -> str:
         if "/media/" in url:
             url = url.split("/media/", 1)[1]
     return f"/media/{url}" if not url.startswith("/media/") else url
-
-
-# -------------------------
-# Shared helper: normalize documents and build homepage response
-def normalize_and_build_response(boardinghouses_docs, page: int, limit: int, filter: str):
-    houses = []
-    for doc in boardinghouses_docs or []:
-        try:
-            raw = doc.to_dict() or {}
-        except Exception:
-            logger.exception("Failed to parse Firestore doc id=%s", getattr(doc, "id", "<unknown>"))
-            continue
-
-        doc_id = getattr(doc, "id", raw.get("id", ""))
-
-        safe = {
-            "id": str(doc_id),
-            "name": raw.get("name") or raw.get("name_boardinghouse") or "Unnamed",
-            # ✅ Normalize media fields
-            "cover_image": normalize_media_url(raw.get("cover_image") or raw.get("image")),
-            "gallery_images": [normalize_media_url(x) for x in (raw.get("gallery_images") or raw.get("images") or [])],
-            "location": raw.get("location") or "",
-            "rating": raw.get("rating") if isinstance(raw.get("rating"), (int, float)) else None,
-            "type": raw.get("type") or "boardinghouse",
-            "gender_male": bool(raw.get("gender_male")),
-            "gender_female": bool(raw.get("gender_female")),
-            "gender_both": bool(raw.get("gender_both")),
-            "teaser_video": normalize_media_url(raw.get("teaser_video") or raw.get("video")),
-        }
-        houses.append(safe)
-
-    # ... keep the rest of your pagination and homepage shaping logic unchanged ...
 
 
 # ---------------------------
@@ -167,24 +138,20 @@ async def get_home(
     try:
         # Decide which university will be used for querying
         uni = university or current_user.get("university")
+        requester_uni = current_user.get("university") or uni
 
-        # Validation: if client explicitly requested scoped browsing, validate the requester
-        # against their own university (allow browsing other universities).
+        # Always validate student identity against the authenticated student's own
+        # university so browsing/filtering other campuses never fails 403.
         try:
-            if scope and scope.lower() == "scoped":
-                requester_uni = current_user.get("university")
-                logger.debug("Scope=scoped: validating student_id=%s against requester_uni=%s", student_id, requester_uni)
-                validate_student_identity(requester_uni, student_id)
-            else:
-                logger.debug("Default scope: validating student_id=%s against uni=%s", student_id, uni)
-                validate_student_identity(uni, student_id)
+            logger.debug("Validating student_id=%s against requester_uni=%s (target_uni=%s scope=%s)", student_id, requester_uni, uni, scope)
+            validate_student_identity(requester_uni, student_id)
         except HTTPException:
             raise
         except Exception:
-            logger.exception("validate_student_identity unexpected error for uni=%s student_id=%s", uni, student_id)
+            logger.exception("validate_student_identity unexpected error for uni=%s student_id=%s", requester_uni, student_id)
             raise HTTPException(status_code=500, detail="Error validating student identity")
 
-        # Determine universities for broad/global queries
+        # Determine universities for broad/global queries and expand Firestore aliases
         if region:
             logger.debug("Region provided: %s", region)
             if region not in REGIONS:
@@ -194,7 +161,8 @@ async def get_home(
             universities = [university]
         else:
             universities = [uni]
-        logger.debug("Universities to query: %s", universities)
+        universities = expand_university_aliases(universities)
+        logger.debug("Universities to query (with aliases): %s", universities)
 
         # Run global query safely (array_contains_any) or fallback to scoped HOME
         boardinghouses_docs = []
@@ -211,18 +179,24 @@ async def get_home(
                 logger.exception("Global BOARDINGHOUSES query failed for universities=%s", universities)
                 raise HTTPException(status_code=500, detail="Error querying boardinghouses")
 
-        # Fallback: scoped HOME/{uni}/BOARDHOUSE
+        # Fallback: scoped HOME/{alias}/BOARDHOUSE
         if not boardinghouses_docs:
             try:
-                logger.debug("Falling back to HOME/%s/BOARDHOUSE (limit=100)", uni)
-                boardinghouses_docs = db.collection("HOME").document(uni).collection("BOARDHOUSE").limit(100).get()
+                for alias in universities or [uni]:
+                    logger.debug("Falling back to HOME/%s/BOARDHOUSE (limit=100)", alias)
+                    docs = db.collection("HOME").document(alias).collection("BOARDHOUSE").limit(100).get()
+                    if not docs:
+                        docs = db.collection("HOME").document(alias).collection("boardinghouse").limit(100).get()
+                    if docs:
+                        boardinghouses_docs = docs
+                        break
                 logger.debug("Scoped fallback returned %d docs", len(boardinghouses_docs) if boardinghouses_docs is not None else 0)
             except Exception:
                 logger.exception("Scoped fallback query failed for HOME/%s/BOARDHOUSE", uni)
                 raise HTTPException(status_code=500, detail="Error querying scoped boardinghouses")
 
         # Normalize and return
-        return normalize_and_build_response(boardinghouses_docs, page, limit, filter)
+        return normalize_and_build_response(boardinghouses_docs, page, limit, filter, university=uni)
 
     except HTTPException:
         raise
@@ -292,7 +266,7 @@ async def get_home_scoped(
             raise HTTPException(status_code=500, detail="Error querying boardinghouses")
 
         # Step 5: normalize and build response
-        return normalize_and_build_response(boardinghouses_docs, page, limit, filter)
+        return normalize_and_build_response(boardinghouses_docs, page, limit, filter, university=university)
 
     except HTTPException:
         raise
@@ -322,13 +296,237 @@ def safe_array_contains_any(collection_ref, field, values):
         raise HTTPException(status_code=500, detail="Error querying boardinghouses")
 
 
+_ROOM_PRICE_SPECS = (
+    ("single", "Single Room", "singleroom", "price_1"),
+    ("shared_2", "2 Shared Room", "sharedroom_2", "price_2"),
+    ("shared_3", "3 Shared Room", "sharedroom_3", "price_3"),
+    ("shared_4", "4 Shared Room", "sharedroom_4", "price_4"),
+    ("shared_5", "5 Shared Room", "sharedroom_5", "price_5"),
+    ("shared_6", "6 Shared Room", "sharedroom_6", "price_6"),
+    ("shared_12", "12 Shared Room", "sharedroom_12", "price_12"),
+    ("apartment", "Apartment", "apartment", "price_apartment"),
+)
+
+_ROOM_SLUG_TO_SPEC = {
+    slug: (label, status_key, price_key)
+    for slug, label, status_key, price_key in _ROOM_PRICE_SPECS
+}
+
+_FILTER_ALIASES = {
+    "": "all",
+    "all": "all",
+    "new": "new",
+    "newest": "new",
+    "near": "near_campus",
+    "near_campus": "near_campus",
+    "single": "single",
+    "single_room": "single",
+    "single_rooms": "single",
+    "singleroom": "single",
+    "shared": "shared",
+    "shared_rooms": "shared",
+    "shared_2": "shared_2",
+    "2_shared": "shared_2",
+    "two_shared": "shared_2",
+    "sharedroom_2": "shared_2",
+    "shared_3": "shared_3",
+    "3_shared": "shared_3",
+    "three_shared": "shared_3",
+    "sharedroom_3": "shared_3",
+    "shared_4": "shared_4",
+    "4_shared": "shared_4",
+    "four_shared": "shared_4",
+    "sharedroom_4": "shared_4",
+    "shared_5": "shared_5",
+    "5_shared": "shared_5",
+    "sharedroom_5": "shared_5",
+    "shared_6": "shared_6",
+    "6_shared": "shared_6",
+    "sharedroom_6": "shared_6",
+    "shared_12": "shared_12",
+    "12_shared": "shared_12",
+    "sharedroom_12": "shared_12",
+    "apartment": "apartment",
+    "female": "female",
+    "female_only": "female",
+    "male": "male",
+    "male_only": "male",
+    "mixed": "mixed",
+    "both": "mixed",
+}
+
+
+def _normalize_filter_key(filter_str: Optional[str]) -> str:
+    key = re.sub(r"[\s-]+", "_", str(filter_str or "").strip().lower())
+    return _FILTER_ALIASES.get(key, key or "all")
+
+
+def _is_room_available(status_val) -> bool:
+    s = str(status_val or "").strip().lower()
+    return "available" in s and "unavailable" not in s
+
+
+def _parse_numeric_price(val) -> Optional[int]:
+    if val is None:
+        return None
+    match = re.search(r"\d+(?:,\d+)*", str(val))
+    if not match:
+        return None
+    digits = match.group(0).replace(",", "")
+    if not digits:
+        return None
+    num = int(digits)
+    return num if num > 0 else None
+
+
+def _is_room_supported(status_val, price_val) -> bool:
+    s = str(status_val or "").strip().lower()
+    if s and "not supported" not in s and s not in {"none", "null", "n/a", "false", "0", "-"}:
+        return True
+    return _parse_numeric_price(price_val) is not None
+
+
+def _infer_slug_from_label(room_type_val: Optional[str]) -> Optional[str]:
+    text = str(room_type_val or "").strip().lower()
+    if not text:
+        return None
+    if "single" in text:
+        return "single"
+    if "apartment" in text:
+        return "apartment"
+    for num in ("12", "6", "5", "4", "3", "2"):
+        if num in text:
+            return f"shared_{num}"
+    if "shared" in text:
+        return "shared"
+    return None
+
+
+def _extract_room_types(raw: dict) -> tuple[list[str], list[str]]:
+    supported: list[str] = []
+    available: list[str] = []
+    for slug, _, status_key, price_key in _ROOM_PRICE_SPECS:
+        status_val = raw.get(status_key)
+        price_val = raw.get(price_key)
+        if _is_room_supported(status_val, price_val):
+            supported.append(slug)
+        if _is_room_available(status_val):
+            available.append(slug)
+
+    if not supported:
+        fallback_slug = _infer_slug_from_label(raw.get("room_type"))
+        if fallback_slug:
+            supported.append(fallback_slug)
+    return supported, available
+
+
+def _pick_starting_price(
+    raw: dict,
+    preferred_slug: Optional[str] = None,
+    supported_slugs: Optional[list[str]] = None,
+) -> Optional[str]:
+    if preferred_slug and preferred_slug in _ROOM_SLUG_TO_SPEC:
+        _, _, price_key = _ROOM_SLUG_TO_SPEC[preferred_slug]
+        num = _parse_numeric_price(raw.get(price_key))
+        if num is not None:
+            return str(num)
+    elif preferred_slug == "shared":
+        shared_avail_prices = []
+        shared_any_prices = []
+        for slug, _, status_key, price_key in _ROOM_PRICE_SPECS:
+            if not slug.startswith("shared_"):
+                continue
+            num = _parse_numeric_price(raw.get(price_key))
+            if num is None:
+                continue
+            shared_any_prices.append(num)
+            if _is_room_available(raw.get(status_key)):
+                shared_avail_prices.append(num)
+        if shared_avail_prices:
+            return str(min(shared_avail_prices))
+        if shared_any_prices:
+            return str(min(shared_any_prices))
+
+    avail_prices = []
+    any_prices = []
+    for _, _, status_key, price_key in _ROOM_PRICE_SPECS:
+        num = _parse_numeric_price(raw.get(price_key))
+        if num is None:
+            continue
+        any_prices.append(num)
+        if _is_room_available(raw.get(status_key)):
+            avail_prices.append(num)
+    if avail_prices:
+        return str(min(avail_prices))
+    if any_prices:
+        return str(min(any_prices))
+    direct = _parse_numeric_price(raw.get("price"))
+    return str(direct) if direct is not None else None
+
+
+def _pick_room_summary(
+    raw: dict,
+    preferred_slug: Optional[str] = None,
+    supported_slugs: Optional[list[str]] = None,
+) -> Optional[str]:
+    supported = supported_slugs or []
+    if preferred_slug and preferred_slug in _ROOM_SLUG_TO_SPEC:
+        if not supported or preferred_slug in supported:
+            return _ROOM_SLUG_TO_SPEC[preferred_slug][0]
+    elif preferred_slug == "shared":
+        for slug, label, status_key, _ in _ROOM_PRICE_SPECS:
+            if slug.startswith("shared_") and _is_room_available(raw.get(status_key)):
+                return label
+        for slug in supported:
+            if slug.startswith("shared_") and slug in _ROOM_SLUG_TO_SPEC:
+                return _ROOM_SLUG_TO_SPEC[slug][0]
+
+    for _, label, status_key, _ in _ROOM_PRICE_SPECS:
+        if _is_room_available(raw.get(status_key)):
+            return label
+    for _, label, _, price_key in _ROOM_PRICE_SPECS:
+        if _parse_numeric_price(raw.get(price_key)) is not None:
+            return label
+    for slug in supported:
+        if slug in _ROOM_SLUG_TO_SPEC:
+            return _ROOM_SLUG_TO_SPEC[slug][0]
+    return raw.get("room_type")
+
+
+def _to_utc_timestamp(val) -> float:
+    try:
+        dt = val.to_datetime() if hasattr(val, "to_datetime") else val
+        if isinstance(dt, datetime):
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+    except Exception:
+        pass
+    return 0.0
+
+
 # -------------------------
 # Shared helper: normalize documents and build homepage response
-def normalize_and_build_response(boardinghouses_docs, page: int, limit: int, filter: str):
+def normalize_and_build_response(
+    boardinghouses_docs,
+    page: int,
+    limit: int,
+    filter: str,
+    university: Optional[str] = None,
+    only_available_rooms: bool = False,
+):
     """
     Normalize Firestore docs into the homepage response shape.
-    Defensive: skips malformed docs, normalizes created_at, computes cover image and gender.
+    Defensive: skips malformed docs, normalizes created_at, computes cover image, room types, and gender.
+    Applies all filters before pagination so matches on later pages are not missed.
     """
+    fkey = _normalize_filter_key(filter)
+    preferred_slug = (
+        fkey
+        if (fkey in _ROOM_SLUG_TO_SPEC or fkey == "shared")
+        else None
+    )
+
     houses = []
     for doc in boardinghouses_docs or []:
         try:
@@ -338,17 +536,17 @@ def normalize_and_build_response(boardinghouses_docs, page: int, limit: int, fil
             continue
 
         doc_id = getattr(doc, "id", raw.get("id", ""))
-        ca = raw.get("created_at")
-        try:
-            if hasattr(ca, "to_datetime"):
-                created_at = ca.to_datetime()
-            elif isinstance(ca, datetime):
-                created_at = ca
-            else:
-                created_at = datetime.utcnow()
-        except Exception:
-            logger.exception("created_at normalization failed for doc id=%s", doc_id)
-            created_at = datetime.utcnow()
+        created_at_ts = _to_utc_timestamp(raw.get("created_at"))
+        commute_map = raw.get("commute") or commute_for_house(raw)
+        picked = pick_campus(commute_map, university) or {}
+
+        supported_rooms, available_rooms = _extract_room_types(raw)
+        gender = (
+            "mixed" if raw.get("gender_both")
+            else "male" if raw.get("gender_male")
+            else "female" if raw.get("gender_female")
+            else "both"
+        )
 
         safe = {
             "id": str(doc_id),
@@ -358,17 +556,50 @@ def normalize_and_build_response(boardinghouses_docs, page: int, limit: int, fil
             "location": raw.get("location") or "",
             "rating": raw.get("rating") if isinstance(raw.get("rating"), (int, float)) else None,
             "type": raw.get("type") or "boardinghouse",
-            "created_at": created_at,
-            "gender_male": bool(raw.get("gender_male")),
-            "gender_female": bool(raw.get("gender_female")),
-            "gender_both": bool(raw.get("gender_both")),
+            "created_at_ts": created_at_ts,
+            "gender": gender,
             "teaser_video": raw.get("teaser_video") or raw.get("video") or None,
+            "price": _pick_starting_price(raw, preferred_slug=preferred_slug, supported_slugs=supported_rooms),
+            "room_type": _pick_room_summary(raw, preferred_slug=preferred_slug, supported_slugs=supported_rooms),
+            "room_types": supported_rooms,
+            "available_room_types": available_rooms,
+            "amenities": list(raw.get("amenities") or []),
+            "commute": commute_map,
+            "walk_minutes": picked.get("walk_minutes"),
+            "distance_m": picked.get("distance_m"),
+            "campus": picked.get("campus"),
         }
         houses.append(safe)
 
-    # Apply filter
-    if filter and filter.lower() == "new":
-        houses.sort(key=lambda h: h.get("created_at", datetime.min), reverse=True)
+    # Apply filter before pagination
+    if fkey == "new":
+        houses.sort(key=lambda h: h.get("created_at_ts", 0.0), reverse=True)
+    elif fkey == "near_campus":
+        houses = [
+            h for h in houses
+            if (h.get("walk_minutes") is not None and h["walk_minutes"] <= 25)
+            or (h.get("distance_m") is not None and h["distance_m"] <= 2000)
+        ]
+        houses.sort(key=lambda h: h.get("walk_minutes") if h.get("walk_minutes") is not None else 9999)
+    elif fkey == "female":
+        houses = [h for h in houses if h.get("gender") == "female"]
+    elif fkey == "male":
+        houses = [h for h in houses if h.get("gender") == "male"]
+    elif fkey == "mixed":
+        houses = [h for h in houses if h.get("gender") in ("mixed", "both")]
+    elif fkey == "shared":
+        houses = [
+            h for h in houses
+            if any(
+                r.startswith("shared_") or r == "shared"
+                for r in (h.get("available_room_types") if only_available_rooms else h.get("room_types")) or []
+            )
+        ]
+    elif fkey in _ROOM_SLUG_TO_SPEC:
+        houses = [
+            h for h in houses
+            if fkey in ((h.get("available_room_types") if only_available_rooms else h.get("room_types")) or [])
+        ]
 
     # Pagination
     total = len(houses)
@@ -382,27 +613,27 @@ def normalize_and_build_response(boardinghouses_docs, page: int, limit: int, fil
         legacy_image = data.get("cover_image") or (images_list[0] if images_list else None)
         cover = str(legacy_image) if legacy_image else "https://via.placeholder.com/400x200"
 
-        gender = (
-            "mixed" if data.get("gender_both")
-            else "male" if data.get("gender_male")
-            else "female" if data.get("gender_female")
-            else "both"
-        )
-
         try:
             item_kwargs = {
                 "id": str(data.get("id", "")),
                 "name_boardinghouse": str(data.get("name", "Unnamed")),
                 "image": cover,
                 "cover_image": str(data.get("cover_image") or cover),
-                "gender": gender,
+                "gender": data.get("gender") or "both",
                 "location": str(data.get("location", "") or ""),
                 "rating": (data.get("rating") if isinstance(data.get("rating"), (int, float)) else None),
                 "type": str(data.get("type", "boardinghouse")),
                 "teaser_video": (str(data.get("teaser_video")) if data.get("teaser_video") else None),
+                "price": data.get("price"),
+                "room_type": data.get("room_type"),
+                "room_types": data.get("room_types") or [],
+                "available_room_types": data.get("available_room_types") or [],
+                "amenities": data.get("amenities") or [],
+                "commute": data.get("commute"),
+                "walk_minutes": data.get("walk_minutes"),
+                "distance_m": data.get("distance_m"),
+                "campus": data.get("campus"),
             }
-            if "price" in BoardingHouseHomepage.__fields__:
-                item_kwargs["price"] = data.get("price", None) or "N/A"
             homepage_data.append(BoardingHouseHomepage(**item_kwargs).dict())
         except Exception:
             logger.exception("Failed to build BoardingHouseHomepage for doc id=%s", data.get("id"))
@@ -430,7 +661,7 @@ async def get_boardinghouse_summary(
     student_id: str,
     current_user: dict = Depends(get_current_user),
 ):
-    validate_student_identity(university, student_id)
+    validate_student_identity(current_user.get("university") or university, student_id)
 
     # Try global collection first
     ref = db.collection("BOARDINGHOUSES").document(id).get()
@@ -494,6 +725,9 @@ async def get_boardinghouse_summary(
         or (gallery_items[0]["url"] if gallery_items else None)
     )
 
+    commute_map = data.get("commute") or commute_for_house(data)
+    picked = pick_campus(commute_map, university) or {}
+
     payload = {
         "id": id,
         "name": data.get("name", "Unnamed"),
@@ -536,6 +770,10 @@ async def get_boardinghouse_summary(
         "GPS_coordinates": data.get("GPS_coordinates"),
         "yango_coordinates": data.get("yango_coordinates"),
         "phone_number": data.get("phone_number") or data.get("phoneNumber") or None,
+        "commute": commute_map,
+        "walk_minutes": picked.get("walk_minutes"),
+        "distance_m": picked.get("distance_m"),
+        "campus": picked.get("campus"),
     }
 
     # ✅ Debug print before returning
@@ -559,7 +797,7 @@ async def get_landlord_phone(
     student_id: str,
     current_user: dict = Depends(get_current_user),
 ):
-    validate_student_identity(university, student_id)
+    validate_student_identity(current_user.get("university") or university, student_id)
 
     # Fetch boarding house document
     ref = db.collection("BOARDINGHOUSES").document(id).get()
@@ -616,49 +854,6 @@ async def get_landlord_phone(
 #  Add them below ensuring all referenced helpers and imports exist.)
 
 
-# ---------------------------
-# 🌍 Regional anchor dictionary (you can expand easily)
-region_centers = {
-    "lusaka_west": {
-        "center": (-15.4098313, 28.206743),
-        "NE": (-15.4061, 28.20963),
-        "NW": (-15.4060, 28.2043),
-        "SE": (-15.4110, 28.20907),
-        "SW": (-15.4116, 28.2037),
-    },
-    # "chongwe": {"center": (-15.3292, 28.6820), ...}
-}
-
-
-# --------------------------------------------------
-# ⚙️ Helper: Apply subtle drift correction per region
-def resolve_region_offset(region: Optional[str], dest_lat: float, dest_lon: float):
-    """
-    Applies a small directional offset (in meters) based on regional center
-    to correct visual drift on Google/Yango maps.
-    """
-    if not region or region not in region_centers:
-        return dest_lat, dest_lon
-
-    rdata = region_centers[region]
-    center_lat, center_lon = rdata["center"]
-
-    # Approx. meters per degree at this latitude
-    m_per_deg_lat = 111_320
-    m_per_deg_lon = 111_320 * math.cos(math.radians(center_lat))
-
-    # Calculate distance and direction vector
-    diff_lat = dest_lat - center_lat
-    diff_lon = dest_lon - center_lon
-
-    # Apply subtle correction (5–10 m depending on direction)
-    correction_m = 8.0
-    adj_lat = dest_lat + (correction_m / m_per_deg_lat) * (1 if diff_lat >= 0 else -1)
-    adj_lon = dest_lon + (correction_m / m_per_deg_lon) * (1 if diff_lon >= 0 else -1)
-
-    return round(adj_lat, 6), round(adj_lon, 6)
-
-
 # --------------------------------------------------
 # 🚕 Yango Directions Endpoint (Android-safe)
 # --------------------------------------------------
@@ -675,47 +870,44 @@ async def get_yango_links(
     region: Optional[str] = Query(None),
     current_user: dict = Depends(get_premium_student),
 ):
-    validate_student_identity(university, student_id)
+    validate_student_identity(current_user.get("university") or university, student_id)
 
-    # 🔹 Try region-based lookup first
-    dest_lat, dest_lon = None, None
-    if region:
-        try:
-            dest_lat, dest_lon = get_boardinghouse_coords(region, id)
-        except Exception:
-            pass
-
-    # 🔹 Fallback to Firestore
-    if not dest_lat or not dest_lon:
+    # 🔹 Resolve coordinates from Firestore (with legacy fallback)
+    try:
+        dest_lat, dest_lon = get_boardinghouse_coords(region, id, university=university)
+    except Exception:
         doc = db.collection("BOARDINGHOUSES").document(id).get()
+        if not doc.exists:
+            doc = db.collection("HOME").document(university).collection("BOARDHOUSE").document(id).get()
         if not doc.exists:
             doc = db.collection("HOME").document(university).collection("boardinghouse").document(id).get()
         if not doc.exists:
             raise HTTPException(status_code=404, detail="Boarding house not found")
 
-        data = doc.to_dict()
+        data = doc.to_dict() or {}
         coords = data.get("yango_coordinates") or data.get("GPS_coordinates")
         if not coords or len(coords) != 2:
             raise HTTPException(status_code=400, detail="Yango coordinates missing")
         dest_lat, dest_lon = coords
 
-    # ✅ Apply drift correction
+    # ✅ Apply drift correction via Firestore-backed region_router
     dest_lat, dest_lon = resolve_region_offset(region, dest_lat, dest_lon)
 
-    # Build links
-    browser_link = (
-        "https://yango.com/en_int/order/"
-        f"?gfrom={current_lat},{current_lon}&gto={dest_lat},{dest_lon}"
-        f"&tariff={tariff}&lang={lang}"
-    )
-    deep_link = (
-        f"yango://route?start-lat={current_lat}&start-lon={current_lon}"
-        f"&end-lat={dest_lat}&end-lon={dest_lon}"
+    # Build links (both main Yango app + Yango Lite fallback)
+    links = build_yango_link_bundle(
+        end_lat=dest_lat,
+        end_lon=dest_lon,
+        start_lat=current_lat,
+        start_lon=current_lon,
+        tariff=tariff,
+        lang=lang,
     )
 
+    if secure:
+        return build_opaque_yango_response(links)
+
     return {
-        "browser_link": browser_link,
-        "deep_link": deep_link,
+        **links,
         "pickup": [current_lat, current_lon],
         "dropoff": [dest_lat, dest_lon],
         "region": region or "direct",
@@ -739,25 +931,21 @@ async def get_google_directions(
     region: Optional[str] = Query(None),
     current_user: dict = Depends(get_premium_student),
 ):
-    validate_student_identity(university, student_id)
+    validate_student_identity(current_user.get("university") or university, student_id)
 
-    # 🔹 Try region-based lookup first
-    dest_lat, dest_lon = None, None
-    if region:
-        try:
-            dest_lat, dest_lon = get_boardinghouse_coords(region, id)
-        except Exception:
-            pass
-
-    # 🔹 Fallback to Firestore GPS coordinates
-    if not dest_lat or not dest_lon:
+    # 🔹 Resolve coordinates from Firestore (with legacy fallback)
+    try:
+        dest_lat, dest_lon = get_boardinghouse_coords(region, id, university=university)
+    except Exception:
         ref = db.collection("BOARDINGHOUSES").document(id).get()
+        if not ref.exists:
+            ref = db.collection("HOME").document(university).collection("BOARDHOUSE").document(id).get()
         if not ref.exists:
             ref = db.collection("HOME").document(university).collection("boardinghouse").document(id).get()
         if not ref.exists:
             raise HTTPException(status_code=404, detail="Boarding house not found")
 
-        data = ref.to_dict()
+        data = ref.to_dict() or {}
         coords = data.get("GPS_coordinates")
         if not coords or len(coords) != 2:
             raise HTTPException(status_code=400, detail="Google coordinates not available")
@@ -787,12 +975,13 @@ async def redirect_to_yango(token: str):
     if not data:
         raise HTTPException(status_code=401, detail="Invalid or expired token")
 
-    deep_link = (
-        f"yango://route?start-lat={data['start_lat']}&start-lon={data['start_lon']}"
-        f"&end-lat={data['end_lat']}&end-lon={data['end_lon']}"
-        f"&appmetrica_tracking_id=1178268795219780156"
+    yango_url = build_yango_link(
+        end_lat=data["end_lat"],
+        end_lon=data["end_lon"],
+        start_lat=data.get("start_lat"),
+        start_lon=data.get("start_lon"),
     )
-    return RedirectResponse(url=deep_link)
+    return RedirectResponse(url=yango_url)
 
 
 @router.get("/google/redirect/{token}")
@@ -1193,18 +1382,15 @@ async def landlord_yango_preview(
     except Exception:
         pass
 
-    browser_link = (
-        f"https://yango.com/en_int/order/"
-        f"?gto={dest_lat},{dest_lon}&tariff={tariff}&lang={lang}"
-    )
-    deep_link = (
-        f"yango://route?"
-        f"end-lat={dest_lat}&end-lon={dest_lon}"
+    links = build_yango_link_bundle(
+        end_lat=dest_lat,
+        end_lon=dest_lon,
+        tariff=tariff,
+        lang=lang,
     )
 
     return {
-        "browser_link": browser_link,
-        "deep_link": deep_link,
+        **links,
         "service": "yango",
         "boardinghouse_id": house_id,
         "region": region or "direct",

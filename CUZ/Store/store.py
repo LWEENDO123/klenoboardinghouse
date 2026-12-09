@@ -7,7 +7,8 @@ from CUZ.core.firebase import db
 from CUZ.Store.models import Store
 from CUZ.core.security import get_premium_student, get_current_admin
 from CUZ.core.config import CLUSTERS
-from CUZ.routers.region_router import recalculate_origin
+from CUZ.routers.region_router import build_yango_link_bundle, recalculate_origin
+from CUZ.utils.token_utils import build_opaque_yango_response
 
 
 
@@ -166,6 +167,7 @@ async def get_yango_directions(
     student_id: str,
     current_lat: float = Query(...),
     current_lon: float = Query(...),
+    secure: bool = Query(False),
     region: Optional[str] = Query(None, description="Optional region hub for recalculation"),
     current_user: dict = Depends(get_premium_student)
 ):
@@ -185,21 +187,18 @@ async def get_yango_directions(
         # ✅ Use shared recalculation logic
         new_lat, new_lon = recalculate_origin(current_lat, current_lon, region)
 
-        browser_link = (
-            f"https://yango.com/en_int/order/"
-            f"?gfrom={new_lat},{new_lon}"
-            f"&gto={yango_coordinates[0]},{yango_coordinates[1]}"
-            f"&tariff=econom&lang=en"
-        )
-        deep_link = (
-            f"yango://route?"
-            f"start-lat={new_lat}&start-lon={new_lon}"
-            f"&end-lat={yango_coordinates[0]}&end-lon={yango_coordinates[1]}"
+        links = build_yango_link_bundle(
+            end_lat=yango_coordinates[0],
+            end_lon=yango_coordinates[1],
+            start_lat=new_lat,
+            start_lon=new_lon,
         )
 
+        if secure:
+            return build_opaque_yango_response(links)
+
         return {
-            "browser_link": browser_link,
-            "deep_link": deep_link,
+            **links,
             "service": "yango",
             "adjusted_origin": [new_lat, new_lon],
             "region": region or "none"

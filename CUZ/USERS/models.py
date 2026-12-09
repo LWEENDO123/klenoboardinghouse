@@ -67,7 +67,7 @@ class StudentSignup(StrictSanitizedModel):
 class LandlordSignup(StrictSanitizedModel):
     first_name: constr(min_length=2, max_length=15, pattern=r"^[A-Za-z ]+$")
     last_name: constr(min_length=2, max_length=15, pattern=r"^[A-Za-z ]+$")
-    boarding_house: constr(min_length=2, max_length=100)
+    boarding_house: Optional[constr(max_length=100)] = None
     email: EmailStr
     password: constr(min_length=8, max_length=64)
     phone_number: constr(min_length=7, max_length=15, pattern=r"^[0-9]+$")
@@ -80,6 +80,11 @@ class LandlordSignup(StrictSanitizedModel):
     @field_validator("email", mode="before")
     def lowercase_email(cls, v: str) -> str:
         return v.lower().strip()
+
+    @field_validator("phone_number", mode="before")
+    def normalize_phone_input(cls, v: str) -> str:
+        import re
+        return re.sub(r"[^0-9]", "", str(v or ""))
 
     @field_validator("phone_number")
     def validate_phone(cls, v: str) -> str:
