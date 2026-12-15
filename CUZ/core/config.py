@@ -8,36 +8,41 @@ from CUZ.core.firebase import db   # adjust import path if needed
 # ==============================
 # Define clusters of universities that share the same region.
 # This can later be loaded dynamically from Firestore if needed.
+_KALINGALINGA_CLUSTER = ["UNZAM", "CHRESO", "UNILUSM", "CUZMED"]
+
 CLUSTERS = {
-    "UNZAM": ["UNZAM", "CHRESO", "UNILUS"],
-    "UNZA": ["UNZAM", "CHRESO", "UNILUS"],
-    "CHRESO": ["UNZAM", "CHRESO", "UNILUS"],
-    "UNILUS": ["UNZAM", "CHRESO", "UNILUS"],
-    "CUZ": ["CUZ"],  # standalone
+    "UNZAM": _KALINGALINGA_CLUSTER,
+    "UNZA": _KALINGALINGA_CLUSTER,
+    "CHRESO": _KALINGALINGA_CLUSTER,
+    "UNILUSM": _KALINGALINGA_CLUSTER,
+    "UNILUS": _KALINGALINGA_CLUSTER,
+    "CUZMED": _KALINGALINGA_CLUSTER,
+    "CUZM": ["CUZM"],  # standalone
+    "CUZ": ["CUZM"],  # standalone legacy alias
 }
 
 UNIVERSITY_ALIASES = {
-    "CUZ": ["CUZ", "CUZM", "CUZMED"],
-    "CUZM": ["CUZM", "CUZ", "CUZMED"],
-    "CUZMED": ["CUZMED", "CUZM", "CUZ"],
+    "CUZM": ["CUZM", "CUZ"],
+    "CUZ": ["CUZM", "CUZ"],
+    "CUZMED": ["CUZMED"],
     "UNZAM": ["UNZAM", "UNZM", "UNZA"],
     "UNZA": ["UNZAM", "UNZM", "UNZA"],
-    "UNZM": ["UNZM", "UNZAM", "UNZA"],
-    "UNILUS": ["UNILUS", "UNILUSM"],
+    "UNZM": ["UNZAM", "UNZM", "UNZA"],
     "UNILUSM": ["UNILUSM", "UNILUS"],
+    "UNILUS": ["UNILUSM", "UNILUS"],
     "CHRESO": ["CHRESO"],
     "CBU": ["CBU"],
 }
 
 CANONICAL_UNIVERSITY = {
-    "CUZ": "CUZ",
-    "CUZM": "CUZ",
-    "CUZMED": "CUZ",
+    "CUZM": "CUZM",
+    "CUZ": "CUZM",
+    "CUZMED": "CUZMED",
     "UNZAM": "UNZAM",
     "UNZA": "UNZAM",
     "UNZM": "UNZAM",
-    "UNILUS": "UNILUS",
-    "UNILUSM": "UNILUS",
+    "UNILUSM": "UNILUSM",
+    "UNILUS": "UNILUSM",
     "CHRESO": "CHRESO",
     "CBU": "CBU",
 }
@@ -56,12 +61,28 @@ def resolve_notification_universities(universities, expand_cluster: bool = True)
     else:
         raw_list = list(universities or [])
 
+    dynamic_lookup = None
+    if expand_cluster:
+        try:
+            from CUZ.routers.campuses_router import get_dynamic_cluster_codes
+            dynamic_lookup = get_dynamic_cluster_codes
+        except Exception:
+            dynamic_lookup = None
+
     resolved: list[str] = []
     for raw in raw_list:
         canon = canonical_university(raw)
         if not canon:
             continue
-        targets = CLUSTERS.get(canon, [canon]) if expand_cluster else [canon]
+        if expand_cluster:
+            if canon in CLUSTERS:
+                targets = list(CLUSTERS[canon])
+            elif dynamic_lookup is not None:
+                targets = dynamic_lookup(canon)
+            else:
+                targets = [canon]
+        else:
+            targets = [canon]
         for t in targets:
             ct = canonical_university(t)
             if ct and ct not in resolved:

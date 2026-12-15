@@ -4,7 +4,7 @@ import string
 import logging
 from fastapi import HTTPException
 from CUZ.core.firebase import db  # Shared Firestore client from core (no re-init)
-  # Shared Firestore client from core (no re-init)
+from CUZ.core.config import expand_university_aliases
 
 
 
@@ -77,10 +77,12 @@ async def save_student_to_firebase(student_data: dict, university: str):
 
 async def get_student_by_email(email: str, university: str):
     try:
-        students_ref = db.collection("USERS").document(university).collection("students")
-        query = students_ref.where("email", "==", email).limit(1).stream()
-        for doc in query:
-            return doc.to_dict()
+        candidates = expand_university_aliases([university]) or [university]
+        for uni in candidates:
+            students_ref = db.collection("USERS").document(uni).collection("students")
+            query = students_ref.where("email", "==", email).limit(1).stream()
+            for doc in query:
+                return doc.to_dict()
         return None
     except Exception as e:
         logger.exception("get_student_by_email failed: %s", e)
@@ -89,10 +91,12 @@ async def get_student_by_email(email: str, university: str):
 
 async def get_student_by_id(student_id: str, university: str):
     try:
-        student_ref = db.collection("USERS").document(university).collection("students").document(student_id)
-        doc = student_ref.get()
-        if doc.exists:
-            return doc.to_dict()
+        candidates = expand_university_aliases([university]) or [university]
+        for uni in candidates:
+            student_ref = db.collection("USERS").document(uni).collection("students").document(student_id)
+            doc = student_ref.get()
+            if doc.exists:
+                return doc.to_dict()
         return None
     except Exception as e:
         logger.exception("get_student_by_id failed: %s", e)
@@ -375,10 +379,12 @@ async def save_union_member_to_firebase(union_data: dict, university: str):
 
 async def get_union_member_by_email(email: str, university: str):
     try:
-        union_ref = db.collection("USERS").document(university).collection("studentunion")
-        query = union_ref.where("email", "==", email).limit(1).stream()
-        for doc in query:
-            return doc.to_dict()
+        candidates = expand_university_aliases([university]) or [university]
+        for uni in candidates:
+            union_ref = db.collection("USERS").document(uni).collection("studentunion")
+            query = union_ref.where("email", "==", email).limit(1).stream()
+            for doc in query:
+                return doc.to_dict()
         return None
     except Exception as e:
         logger.exception("get_union_member_by_email failed: %s", e)
@@ -387,10 +393,12 @@ async def get_union_member_by_email(email: str, university: str):
 
 async def get_union_member_by_id(union_id: str, university: str):
     try:
-        union_ref = db.collection("USERS").document(university).collection("studentunion").document(union_id)
-        doc = union_ref.get()
-        if doc.exists:
-            return doc.to_dict()
+        candidates = expand_university_aliases([university]) or [university]
+        for uni in candidates:
+            union_ref = db.collection("USERS").document(uni).collection("studentunion").document(union_id)
+            doc = union_ref.get()
+            if doc.exists:
+                return doc.to_dict()
         return None
     except Exception as e:
         logger.exception("get_union_member_by_id failed: %s", e)

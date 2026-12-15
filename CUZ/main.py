@@ -48,6 +48,11 @@ from CUZ.HOME.user_routes import router as user_home_router
 from CUZ.Store.store import router as store_router
 from CUZ.ProxyLocation.fine_me import router as proxily_router
 from CUZ.routers.region_router import router as region_router
+from CUZ.routers.campuses_router import router as campuses_router, list_all_campuses
+from CUZ.routers.landlord_records_router import (
+    router as landlord_records_router,
+    scan_landlord_rent_reminders,
+)
 from CUZ.core.security import get_current_user
 from CUZ.yearbook.profile.video import router as video_router
 
@@ -483,8 +488,7 @@ async def scan_premium_status_changes():
 app.include_router(debug_router)
 app.include_router(user_router)        # login/signup open
 app.include_router(webhook_router)  # webhook open
-
-
+app.include_router(campuses_router)    # public campus catalog + admin CRUD
 
 # Protected routers (require JWT Bearer token)
 app.include_router(messages_router, dependencies=[Depends(get_current_user)])
@@ -495,6 +499,7 @@ app.include_router(available_router, dependencies=[Depends(get_current_user)])
 app.include_router(event_router, dependencies=[Depends(get_current_user)])
 app.include_router(notification_router, dependencies=[Depends(get_current_user)])
 app.include_router(boardinghouse_router, dependencies=[Depends(get_current_user)])
+app.include_router(landlord_records_router, dependencies=[Depends(get_current_user)])
 app.include_router(store_router, dependencies=[Depends(get_current_user)])
 app.include_router(proxily_router, dependencies=[Depends(get_current_user)])
 app.include_router(region_router, dependencies=[Depends(get_current_user)])
@@ -557,8 +562,16 @@ async def startup_event():
         hours=1
     )
 
+    # Landlord rent expiry reminders
+    scheduler.add_job(
+        scan_landlord_rent_reminders,
+        "interval",
+        hours=6,
+    )
+
     # Event notifications
-    for uni in ["CUZ", "UNZAM", "CHRESO", "UNILUS"]:
+    for campus in list_all_campuses():
+        uni = campus["code"]
         scheduler.add_job(
             lambda u=uni: asyncio.create_task(process_upcoming_events(u)),
             "cron",
@@ -567,7 +580,7 @@ async def startup_event():
 
     scheduler.start()
 
-    logger.info("[SCHEDULER] Premium expiry + premium scan + event notifications scheduled.")
+    logger.info("[SCHEDULER] Premium expiry + rent reminders + event notifications scheduled.")
 
 # ------------------------------
 # Payment Test Model

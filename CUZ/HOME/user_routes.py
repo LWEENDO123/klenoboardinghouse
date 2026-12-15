@@ -100,18 +100,19 @@ def validate_student_identity(university: str, student_id: str, requester_uni: O
                  student_id, target_uni, allow_cross_university, requester_uni)
 
     try:
-        user_ref = db.collection("USERS").document(target_uni).collection("students").document(student_id)
-        snap = user_ref.get()
+        candidates = expand_university_aliases([target_uni]) or [target_uni]
+        for uni_candidate in candidates:
+            user_ref = db.collection("USERS").document(uni_candidate).collection("students").document(student_id)
+            snap = user_ref.get()
+            if snap.exists:
+                logger.debug("Student validated: USERS/%s/students/%s exists", uni_candidate, student_id)
+                return True
     except Exception:
         logger.exception("Firestore error checking student identity uni=%s student_id=%s", target_uni, student_id)
         raise HTTPException(status_code=500, detail="Error validating student identity")
 
-    if not snap.exists:
-        logger.debug("Student not found: USERS/%s/students/%s", target_uni, student_id)
-        raise HTTPException(status_code=403, detail="Invalid student identity")
-
-    logger.debug("Student validated: USERS/%s/students/%s exists", target_uni, student_id)
-    return True
+    logger.debug("Student not found: USERS/%s/students/%s", target_uni, student_id)
+    raise HTTPException(status_code=403, detail="Invalid student identity")
 
 
 

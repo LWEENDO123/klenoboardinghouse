@@ -140,15 +140,21 @@ def _sync_home_collections(
     old_universities: List[str],
     new_universities: List[str],
 ):
+    from CUZ.routers.campuses_router import ensure_campus_registered
+
     for univ in new_universities:
-        univ_ref = db.collection("HOME").document(univ)
-        if not univ_ref.get().exists:
-            univ_ref.set({
-                "created_at": SERVER_TIMESTAMP,
-                "status": "active",
-                "description": f"Auto-created HOME/{univ}",
-            })
-        univ_ref.collection("BOARDHOUSE").document(bh_id).set(merged_doc, merge=True)
+        try:
+            ensure_campus_registered(univ)
+        except Exception as exc:
+            logger.warning("Auto-register campus %s failed (falling back to HOME write): %s", univ, exc)
+            univ_ref = db.collection("HOME").document(univ)
+            if not univ_ref.get().exists:
+                univ_ref.set({
+                    "created_at": SERVER_TIMESTAMP,
+                    "status": "active",
+                    "description": f"Auto-created HOME/{univ}",
+                })
+        db.collection("HOME").document(univ).collection("BOARDHOUSE").document(bh_id).set(merged_doc, merge=True)
 
     removed = set(old_universities) - set(new_universities)
     for univ in removed:

@@ -32,8 +32,9 @@ COMMUTE_MODEL_VERSION = "walk-v1"
 # overridden at runtime through Firestore CONFIG/campuses (see load_campuses).
 CAMPUSES: Dict[str, dict] = {
     "UNZAM": {"name": "UNZA Main Campus", "coords": (-15.393400, 28.328700)},
-    "CUZ": {"name": "Cavendish Main Campus", "coords": (-15.403314, 28.278487)},
-    "UNILUS": {"name": "UNILUS Main Campus", "coords": (-15.401500, 28.313500)},
+    "CUZM": {"name": "Cavendish Main Campus", "coords": (-15.403314, 28.278487)},
+    "CUZMED": {"name": "Cavendish Medical Campus", "coords": (-15.404706, 28.331178)},
+    "UNILUSM": {"name": "UNILUS Main Campus", "coords": (-15.401500, 28.313500)},
     "CHRESO": {"name": "Chreso University", "coords": (-15.406200, 28.336000)},
 }
 
@@ -137,11 +138,10 @@ def pick_campus(commute: Optional[dict], university: Optional[str]) -> Optional[
     entries = {k: v for k, v in commute.items() if not k.startswith("_") and isinstance(v, dict)}
     if not entries:
         return None
-    uni = (university or "").upper()
-    if uni == "UNZA":
-        uni = "UNZAM"
-    if uni in entries:
-        return {"code": uni, **entries[uni]}
+    from CUZ.core.config import expand_university_aliases
+    for candidate in expand_university_aliases([university]):
+        if candidate in entries:
+            return {"code": candidate, **entries[candidate]}
     code, best = min(entries.items(), key=lambda kv: kv[1].get("walk_minutes", 10 ** 6))
     return {"code": code, **best}
 
@@ -213,7 +213,7 @@ def detect_nearby_campuses(coords, campuses: Optional[Dict[str, dict]] = None) -
         cluster_unis = [nearest_code]
 
     cluster_label = (
-        "UNZA / CHRESO / UNILUS Cluster"
+        "UNZA / CHRESO / UNILUSM / CUZMED Cluster"
         if set(CLUSTERS.get("UNZAM", [])).issubset(set(cluster_unis))
         else ", ".join(cluster_unis)
     )
