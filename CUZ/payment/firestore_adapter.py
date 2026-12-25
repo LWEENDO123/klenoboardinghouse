@@ -1,5 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any
+import hashlib
+import math
 import os
 import json
 from dotenv import load_dotenv
@@ -626,3 +628,530 @@ def finalize_payment_and_unlock_atomic(
         }
 
     return txn_fn(db.transaction())
+
+
+# ------------------------------
+# Landlord contact-unlock quota (Free trial + Premium monthly cap)
+# ------------------------------
+def _normalize_id_list(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    seen = set()
+    out: list[str] = []
+    for item in raw:
+        val = str(item or "").strip()
+        if val and val not in seen:
+            seen.add(val)
+            out.append(val)
+    return out
+
+
+def _contact_device_doc_id(device_token: Optional[str]) -> Optional[str]:
+    raw = str(device_token or "").strip()
+    if not raw or len(raw) < 6:
+        return None
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def compute_free_cooldown_state(
+    student_data: Optional[Dict[str, Any]],
+    device_data: Optional[Dict[str, Any]] = None,
+    *,
+    free_limit: int = 3,
+    cooldown_hours: int = 24,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Compute free-tier 24h daily cooldown state across account and device."""
+    current_time = now or datetime.now(timezone.utc)
+    if current_time.tzinfo is None:
+        current_time = current_time.replace(tzinfo=timezone.utc)
+
+    s_data = student_data if isinstance(student_data, dict) else {}
+    d_data = device_data if isinstance(device_data, dict) else {}
+
+    free_houses = _normalize_id_list(s_data.get("free_contact_houses"))
+    device_houses = _normalize_id_list(d_data.get("unlocked_house_ids"))
+    free_used = max(len(free_houses), int(s_data.get("free_contacts_used") or 0))
+    free_remaining = max(0, free_limit - free_used)
+
+    student_last = parse_iso_datetime(s_data.get("last_contact_unlocked_at"))
+    device_last = parse_iso_datetime(d_data.get("last_unlocked_at"))
+
+    student_dt = student_last if (student_last and free_used > 0) else None
+    device_dt = device_last if (device_last and len(device_houses) > 0) else None
+
+    effective_dt = None
+    source = "student"
+    if student_dt and device_dt:
+        if device_dt > student_dt and free_used == 0:
+            effective_dt = device_dt
+            source = "device"
+        else:
+            effective_dt = max(student_dt, device_dt)
+            source = "device" if (device_dt > student_dt and free_used == 0) else "student"
+    elif student_dt:
+        effective_dt = student_dt
+        source = "student"
+    elif device_dt:
+        effective_dt = device_dt
+        source = "device"
+
+    cooldown_active = False
+    retry_after_seconds = 0
+    next_free_unlock_at: Optional[str] = None
+
+    if free_remaining > 0 and effective_dt is not None and cooldown_hours > 0:
+        next_unlock_dt = effective_dt + timedelta(hours=cooldown_hours)
+        if current_time < next_unlock_dt:
+            cooldown_active = True
+            retry_after_seconds = max(1, int(math.ceil((next_unlock_dt - current_time).total_seconds())))
+            next_free_unlock_at = next_unlock_dt.isoformat()
+
+    return {
+        "free_houses": free_houses,
+        "device_houses": device_houses,
+        "free_used": free_used,
+        "free_remaining": free_remaining,
+        "cooldown_active": cooldown_active,
+        "retry_after_seconds": retry_after_seconds,
+        "next_free_unlock_at": next_free_unlock_at,
+        "source": source,
+    }
+
+
+def reveal_landlord_contact_atomic(
+    *,
+    student_id: str,
+    university: str,
+    house_id: str,
+    is_premium: bool,
+    free_limit: int = 3,
+    cooldown_hours: int = 24,
+    premium_monthly_limit: int = 15,
+    device_token: Optional[str] = None,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """
+    Atomically check and consume a landlord contact reveal quota slot.
+
+    - Free tier: up to `free_limit` (3) unique `house_id`s lifetime per account
+      (and per `device_token` when supplied), paced at max 1 new unlock per
+      `cooldown_hours` (24h).
+    - Active Premium tier: up to `premium_monthly_limit` unique `house_id`s
+      within the current billing/calendar window.
+    - Re-tapping an already-unlocked `house_id` is idempotent and never
+      consumes a new slot or triggers the 24h cooldown.
+    """
+    student_ref = (
+        db.collection("USERS")
+        .document(university)
+        .collection("students")
+        .document(student_id)
+    )
+    device_key = _contact_device_doc_id(device_token)
+    device_ref = db.collection("CONTACT_TRIAL_DEVICES").document(device_key) if device_key else None
+    current_time = now or datetime.now(timezone.utc)
+    if current_time.tzinfo is None:
+        current_time = current_time.replace(tzinfo=timezone.utc)
+
+    @firestore.transactional
+    def txn_fn(transaction):
+        student_snap = student_ref.get(transaction=transaction)
+        student_data = (student_snap.to_dict() or {}) if student_snap.exists else {}
+        device_snap = device_ref.get(transaction=transaction) if device_ref is not None else None
+        device_data = (device_snap.to_dict() or {}) if (device_snap is not None and device_snap.exists) else {}
+
+        cooldown_state = compute_free_cooldown_state(
+            student_data,
+            device_data,
+            free_limit=free_limit,
+            cooldown_hours=cooldown_hours,
+            now=current_time,
+        )
+        free_houses = cooldown_state["free_houses"]
+        device_houses = cooldown_state["device_houses"]
+
+        expiry_dt = parse_iso_datetime(
+            student_data.get("premiumExpiresAt") or student_data.get("premium_expires_at")
+        )
+        window_key = expiry_dt.date().isoformat() if expiry_dt else current_time.strftime("%Y-%m")
+
+        stored_window = str(student_data.get("premium_contact_window") or "").strip()
+        if stored_window == window_key:
+            premium_houses = _normalize_id_list(student_data.get("premium_contact_houses"))
+        else:
+            premium_houses = []
+
+        # Free trial path
+        if not is_premium:
+            if house_id in free_houses:
+                return {
+                    "allowed": True,
+                    "already_unlocked": True,
+                    "reason": "already_unlocked",
+                    "is_premium": False,
+                    "free_contacts_used": len(free_houses),
+                    "free_contacts_limit": free_limit,
+                    "free_contacts_remaining": max(0, free_limit - len(free_houses)),
+                    "free_cooldown_active": cooldown_state["cooldown_active"],
+                    "retry_after_seconds": cooldown_state["retry_after_seconds"],
+                    "next_free_unlock_at": cooldown_state["next_free_unlock_at"],
+                    "premium_contacts_used": len(premium_houses),
+                    "premium_contacts_limit": premium_monthly_limit,
+                }
+
+            if len(free_houses) >= free_limit:
+                return {
+                    "allowed": False,
+                    "already_unlocked": False,
+                    "reason": "free_limit_reached",
+                    "is_premium": False,
+                    "free_contacts_used": len(free_houses),
+                    "free_contacts_limit": free_limit,
+                    "free_contacts_remaining": 0,
+                    "free_cooldown_active": False,
+                    "retry_after_seconds": 0,
+                    "next_free_unlock_at": None,
+                    "premium_contacts_used": len(premium_houses),
+                    "premium_contacts_limit": premium_monthly_limit,
+                }
+
+            if device_ref is not None and len(device_houses) >= free_limit and house_id not in device_houses:
+                return {
+                    "allowed": False,
+                    "already_unlocked": False,
+                    "reason": "device_free_limit_reached",
+                    "is_premium": False,
+                    "free_contacts_used": len(free_houses),
+                    "free_contacts_limit": free_limit,
+                    "free_contacts_remaining": 0,
+                    "free_cooldown_active": False,
+                    "retry_after_seconds": 0,
+                    "next_free_unlock_at": None,
+                    "premium_contacts_used": len(premium_houses),
+                    "premium_contacts_limit": premium_monthly_limit,
+                }
+
+            if cooldown_state["cooldown_active"]:
+                block_reason = "device_daily_cooldown" if cooldown_state["source"] == "device" else "daily_cooldown"
+                return {
+                    "allowed": False,
+                    "already_unlocked": False,
+                    "reason": block_reason,
+                    "is_premium": False,
+                    "free_contacts_used": len(free_houses),
+                    "free_contacts_limit": free_limit,
+                    "free_contacts_remaining": max(0, free_limit - len(free_houses)),
+                    "free_cooldown_active": True,
+                    "retry_after_seconds": cooldown_state["retry_after_seconds"],
+                    "next_free_unlock_at": cooldown_state["next_free_unlock_at"],
+                    "premium_contacts_used": len(premium_houses),
+                    "premium_contacts_limit": premium_monthly_limit,
+                }
+
+            now_iso = current_time.isoformat()
+            updated_free = free_houses + [house_id]
+            remaining_after = max(0, free_limit - len(updated_free))
+            next_unlock_iso = (
+                (current_time + timedelta(hours=cooldown_hours)).isoformat()
+                if remaining_after > 0 and cooldown_hours > 0
+                else None
+            )
+            transaction.set(
+                student_ref,
+                {
+                    "free_contact_houses": updated_free,
+                    "free_contacts_used": len(updated_free),
+                    "last_contact_unlocked_at": now_iso,
+                    "updated_at": now_iso,
+                },
+                merge=True,
+            )
+            if device_ref is not None:
+                updated_device_houses = device_houses if house_id in device_houses else device_houses + [house_id]
+                transaction.set(
+                    device_ref,
+                    {
+                        "unlocked_house_ids": updated_device_houses,
+                        "last_unlocked_at": now_iso,
+                        "last_student_id": student_id,
+                        "last_university": university,
+                        "updated_at": now_iso,
+                    },
+                    merge=True,
+                )
+
+            return {
+                "allowed": True,
+                "already_unlocked": False,
+                "reason": "free_trial_unlocked",
+                "is_premium": False,
+                "free_contacts_used": len(updated_free),
+                "free_contacts_limit": free_limit,
+                "free_contacts_remaining": remaining_after,
+                "free_cooldown_active": remaining_after > 0 and cooldown_hours > 0,
+                "retry_after_seconds": cooldown_hours * 3600 if (remaining_after > 0 and cooldown_hours > 0) else 0,
+                "next_free_unlock_at": next_unlock_iso,
+                "premium_contacts_used": len(premium_houses),
+                "premium_contacts_limit": premium_monthly_limit,
+            }
+
+        # Active Premium path (idempotent across free + current window)
+        if house_id in premium_houses or house_id in free_houses:
+            return {
+                "allowed": True,
+                "already_unlocked": True,
+                "reason": "already_unlocked",
+                "is_premium": True,
+                "free_contacts_used": len(free_houses),
+                "free_contacts_limit": free_limit,
+                "free_contacts_remaining": max(0, free_limit - len(free_houses)),
+                "free_cooldown_active": False,
+                "retry_after_seconds": 0,
+                "next_free_unlock_at": None,
+                "premium_contacts_used": len(premium_houses),
+                "premium_contacts_limit": premium_monthly_limit,
+            }
+
+        if len(premium_houses) >= premium_monthly_limit:
+            return {
+                "allowed": False,
+                "already_unlocked": False,
+                "reason": "premium_limit_reached",
+                "is_premium": True,
+                "free_contacts_used": len(free_houses),
+                "free_contacts_limit": free_limit,
+                "free_contacts_remaining": max(0, free_limit - len(free_houses)),
+                "free_cooldown_active": False,
+                "retry_after_seconds": 0,
+                "next_free_unlock_at": None,
+                "premium_contacts_used": len(premium_houses),
+                "premium_contacts_limit": premium_monthly_limit,
+            }
+
+        now_iso = current_time.isoformat()
+        updated_premium = premium_houses + [house_id]
+        transaction.set(
+            student_ref,
+            {
+                "premium_contact_window": window_key,
+                "premium_contact_houses": updated_premium,
+                "last_contact_unlocked_at": now_iso,
+                "updated_at": now_iso,
+            },
+            merge=True,
+        )
+        return {
+            "allowed": True,
+            "already_unlocked": False,
+            "reason": "premium_unlocked",
+            "is_premium": True,
+            "free_contacts_used": len(free_houses),
+            "free_contacts_limit": free_limit,
+            "free_contacts_remaining": max(0, free_limit - len(free_houses)),
+            "free_cooldown_active": False,
+            "retry_after_seconds": 0,
+            "next_free_unlock_at": None,
+            "premium_contacts_used": len(updated_premium),
+            "premium_contacts_limit": premium_monthly_limit,
+        }
+
+    return txn_fn(db.transaction())
+
+
+# ------------------------------
+# Live Availability Scouts (post-call reports for Admin review)
+# ------------------------------
+def save_availability_report(
+    *,
+    house_id: str,
+    house_data: Dict[str, Any],
+    student_id: str,
+    student_university: str,
+    status: str,
+    note: Optional[str] = None,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """
+    Record or update a student's post-call availability report for Admin review.
+    Keyed by `{house_id}__{student_id}` so each student holds one active vote per house.
+    """
+    current_time = now or datetime.now(timezone.utc)
+    if current_time.tzinfo is None:
+        current_time = current_time.replace(tzinfo=timezone.utc)
+    now_iso = current_time.isoformat()
+
+    report_id = f"{house_id}__{student_id}"
+    report_ref = db.collection("AVAILABILITY_REPORTS").document(report_id)
+    existing_snap = report_ref.get()
+    existing_data = (existing_snap.to_dict() or {}) if existing_snap.exists else {}
+    created_at = existing_data.get("created_at") or now_iso
+
+    payload = {
+        "id": report_id,
+        "house_id": house_id,
+        "house_name": str(house_data.get("name") or house_id),
+        "house_location": str(house_data.get("location") or ""),
+        "landlord_phone": str(house_data.get("phone_number") or house_data.get("phoneNumber") or ""),
+        "universities": list(house_data.get("universities") or []),
+        "student_id": student_id,
+        "student_university": student_university,
+        "status": status,
+        "note": (note or "").strip()[:280] or None,
+        "resolution_status": "open",
+        "created_at": created_at,
+        "updated_at": now_iso,
+    }
+    report_ref.set(payload, merge=True)
+    return payload
+
+
+def list_availability_reports_grouped(
+    *,
+    include_resolved: bool = False,
+) -> list[Dict[str, Any]]:
+    """
+    Aggregate student availability scout reports by boarding house for Admin review.
+    Houses with >= 2 'full' reports are flagged as priority, while single reports remain
+    visible so Admin can review and call the landlord before updating availability.
+    """
+    docs = list(db.collection("AVAILABILITY_REPORTS").stream())
+    grouped: Dict[str, Dict[str, Any]] = {}
+
+    for doc in docs:
+        raw = doc.to_dict() or {}
+        res_status = str(raw.get("resolution_status") or "open").strip().lower()
+        if not include_resolved and res_status != "open":
+            continue
+
+        hid = str(raw.get("house_id") or "").strip()
+        if not hid:
+            continue
+
+        entry = grouped.get(hid)
+        if entry is None:
+            entry = {
+                "house_id": hid,
+                "house_name": raw.get("house_name") or hid,
+                "house_location": raw.get("house_location") or "",
+                "landlord_phone": raw.get("landlord_phone") or "",
+                "universities": list(raw.get("universities") or []),
+                "full_count": 0,
+                "available_count": 0,
+                "no_answer_count": 0,
+                "total_reports": 0,
+                "open_reports": 0,
+                "latest_reported_at": "",
+                "reports": [],
+            }
+            grouped[hid] = entry
+
+        status_val = str(raw.get("status") or "").strip().lower()
+        if status_val == "full":
+            entry["full_count"] += 1
+        elif status_val == "available":
+            entry["available_count"] += 1
+        elif status_val == "no_answer":
+            entry["no_answer_count"] += 1
+
+        entry["total_reports"] += 1
+        if res_status == "open":
+            entry["open_reports"] += 1
+
+        ts = str(raw.get("updated_at") or raw.get("created_at") or "")
+        if ts > entry["latest_reported_at"]:
+            entry["latest_reported_at"] = ts
+
+        entry["reports"].append({
+            "report_id": doc.id,
+            "student_id": raw.get("student_id"),
+            "student_university": raw.get("student_university"),
+            "status": status_val,
+            "note": raw.get("note"),
+            "resolution_status": res_status,
+            "updated_at": ts,
+        })
+
+    # Enrich with live house details (fresh phone number & current open room count)
+    room_fields = (
+        "singleroom",
+        "sharedroom_2",
+        "sharedroom_3",
+        "sharedroom_4",
+        "sharedroom_5",
+        "sharedroom_6",
+        "sharedroom_12",
+        "apartment",
+    )
+    out: list[Dict[str, Any]] = []
+    for hid, item in grouped.items():
+        house_snap = db.collection("BOARDINGHOUSES").document(hid).get()
+        if house_snap.exists:
+            hdata = house_snap.to_dict() or {}
+            item["house_name"] = hdata.get("name") or item["house_name"]
+            item["house_location"] = hdata.get("location") or item["house_location"]
+            item["landlord_phone"] = hdata.get("phone_number") or hdata.get("phoneNumber") or item["landlord_phone"]
+            item["universities"] = list(hdata.get("universities") or item["universities"])
+            open_rooms = [
+                f for f in room_fields
+                if str(hdata.get(f) or "").strip().lower() == "available"
+            ]
+            item["open_room_fields"] = open_rooms
+            item["has_open_rooms"] = len(open_rooms) > 0
+        else:
+            item["open_room_fields"] = []
+            item["has_open_rooms"] = False
+
+        if item["full_count"] >= 2:
+            item["severity"] = "priority"
+        elif item["full_count"] == 1:
+            item["severity"] = "watch"
+        else:
+            item["severity"] = "info"
+
+        item["reports"].sort(key=lambda r: r.get("updated_at") or "", reverse=True)
+        out.append(item)
+
+    out.sort(
+        key=lambda x: (
+            1 if x["full_count"] >= 2 else 0,
+            x["full_count"],
+            x["total_reports"],
+            x["latest_reported_at"],
+        ),
+        reverse=True,
+    )
+    return out
+
+
+def resolve_house_availability_reports(
+    *,
+    house_id: str,
+    action: str,
+    admin_id: str,
+    now: Optional[datetime] = None,
+) -> int:
+    """Mark all open scout reports for `house_id` as resolved after admin review."""
+    current_time = now or datetime.now(timezone.utc)
+    if current_time.tzinfo is None:
+        current_time = current_time.replace(tzinfo=timezone.utc)
+    now_iso = current_time.isoformat()
+
+    docs = list(db.collection("AVAILABILITY_REPORTS").where("house_id", "==", house_id).stream())
+    resolved_count = 0
+    for doc in docs:
+        raw = doc.to_dict() or {}
+        if str(raw.get("resolution_status") or "open").strip().lower() != "open":
+            continue
+        doc_ref = db.collection("AVAILABILITY_REPORTS").document(doc.id)
+        doc_ref.set(
+            {
+                "resolution_status": action,
+                "resolved_at": now_iso,
+                "resolved_by": admin_id,
+                "updated_at": now_iso,
+            },
+            merge=True,
+        )
+        resolved_count += 1
+    return resolved_count

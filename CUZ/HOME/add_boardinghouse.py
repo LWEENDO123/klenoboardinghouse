@@ -10,6 +10,10 @@ from CUZ.USERS.firebase import link_boardinghouses_by_phone
 from datetime import datetime, timezone
 from firebase_admin import messaging
 from CUZ.USERS.security import get_current_admin, get_admin_or_landlord  # ✅ security inside CUZ/USERS
+from CUZ.payment.firestore_adapter import (
+    list_availability_reports_grouped,
+    resolve_house_availability_reports,
+)
 import random
 import string
 from CUZ.yearbook.profile.compress import compress_to_720
@@ -910,6 +914,105 @@ async def admin_recompute_commute(current_user: dict = Depends(get_current_admin
     """Backfill pre-computed walking commute metrics on all boarding house documents."""
     stats = recompute_all(db)
     return {"status": "ok", **stats}
+
+
+_SCOUT_ROOM_STATUS_FIELDS = (
+    "singleroom",
+    "sharedroom_2",
+    "sharedroom_3",
+    "sharedroom_4",
+    "sharedroom_5",
+    "sharedroom_6",
+    "sharedroom_12",
+    "apartment",
+)
+
+
+@router.get("/admin/availability-reports", response_model=dict)
+async def admin_list_availability_reports(
+    include_resolved: bool = Query(False),
+    current_user: dict = Depends(get_current_admin),
+):
+    """
+    List student scout availability reports grouped by boarding house so Admin can
+    phone the landlord and confirm before changing room availability.
+    """
+    try:
+        items = list_availability_reports_grouped(include_resolved=include_resolved)
+        priority_count = sum(1 for item in items if item.get("severity") == "priority")
+        return {
+            "data": items,
+            "total": len(items),
+            "priority_count": priority_count,
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to load availability reports: {str(e)}")
+
+
+@router.post("/admin/availability-reports/{house_id}/resolve", response_model=dict)
+async def admin_resolve_availability_report(
+    house_id: str,
+    payload: dict = Body(...),
+    current_user: dict = Depends(get_current_admin),
+):
+    """
+    Resolve open student scout reports for a boarding house after Admin confirmation.
+    - action: 'confirmed_full' | 'confirmed_available' | 'dismissed'
+    - mark_open_rooms_full: if true, updates currently 'Available' room fields to 'Unavailable'
+    """
+    action = str((payload or {}).get("action") or "dismissed").strip().lower()
+    if action not in {"confirmed_full", "confirmed_available", "dismissed"}:
+        raise HTTPException(status_code=400, detail="Invalid resolution action")
+
+    mark_open_rooms_full = bool((payload or {}).get("mark_open_rooms_full", False))
+    updated_rooms: List[str] = []
+
+    if mark_open_rooms_full:
+        bh_ref = db.collection("BOARDINGHOUSES").document(house_id)
+        bh_doc = bh_ref.get()
+        if not bh_doc.exists:
+            raise HTTPException(status_code=404, detail="Boarding house not found")
+
+        data = bh_doc.to_dict() or {}
+        room_updates = {}
+        for field in _SCOUT_ROOM_STATUS_FIELDS:
+            if str(data.get(field) or "").strip().lower() == "available":
+                room_updates[field] = "Unavailable"
+                updated_rooms.append(field)
+
+        if room_updates:
+            room_updates["updated_at"] = SERVER_TIMESTAMP
+            bh_ref.set(room_updates, merge=True)
+            universities = list(data.get("universities") or [])
+            for univ in universities:
+                db.collection("HOME").document(univ).collection("BOARDHOUSE").document(house_id).set(room_updates, merge=True)
+
+            bh_name = data.get("name", "A boarding house")
+            broadcast_boardinghouse_notification(
+                universities or ["UNZAM"],
+                house_id=house_id,
+                house_name=bh_name,
+                title="Availability Updated",
+                body=f"{bh_name} has been updated after landlord verification.",
+                updates=room_updates,
+                detail_url=f"/home/boardinghouse/{house_id}",
+                expand_cluster=True,
+            )
+
+    admin_id = str(current_user.get("user_id") or "admin")
+    resolved_count = resolve_house_availability_reports(
+        house_id=house_id,
+        action=action,
+        admin_id=admin_id,
+    )
+
+    return {
+        "ok": True,
+        "house_id": house_id,
+        "action": action,
+        "resolved_reports": resolved_count,
+        "rooms_marked_full": updated_rooms,
+    }
 
 
 

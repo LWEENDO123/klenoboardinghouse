@@ -217,10 +217,19 @@ sys.modules["CUZ.core.firebase"] = _firebase_stub
 os.environ.setdefault("SECRET_KEY", "kleno-test-secret-key-at-least-32-bytes-long")
 os.environ.setdefault("LENCO_API_KEY", "test-lenco-secret-key-123456")
 
+_storage_stub = types.ModuleType("CUZ.yearbook.profile.storage")
+_storage_stub.s3_client = FakeStorage()
+_storage_stub.RAILWAY_BUCKET = "test-bucket"
+_storage_stub.BASE_URL = "http://localhost:8000"
+_storage_stub.upload_file_bytes = lambda *args, **kwargs: ""
+sys.modules["CUZ.yearbook.profile.storage"] = _storage_stub
+
+from starlette.requests import Request
 from CUZ.core import security
 from CUZ.payment import firestore_adapter, payment_orchestrator, lenco_gateway
 from CUZ.routers import region_router
 from CUZ.HOME.models import BoardingHouse
+from CUZ.HOME import user_routes as home_user_routes
 
 
 class Phase1UpgradeTests(unittest.TestCase):
@@ -252,6 +261,10 @@ class Phase1UpgradeTests(unittest.TestCase):
         self.assertEqual(q1["tier"], "intro")
         self.assertFalse(q1["premium"])
         self.assertFalse(q1["intro_price_used"])
+        self.assertEqual(q1["free_contacts_used"], 0)
+        self.assertEqual(q1["free_contacts_limit"], 3)
+        self.assertEqual(q1["free_contacts_remaining"], 3)
+        self.assertFalse(q1["free_cooldown_active"])
 
         firestore_adapter.create_pending_payment(
             reference="mobile-ref-1",
@@ -547,6 +560,373 @@ class Phase1UpgradeTests(unittest.TestCase):
             landlord_id="ll_1",
         )
         self.assertEqual(bh.region, "emmasdale")
+
+    # ------------------------------------------------------------------
+    # 6. Landlord Contact Quota (1/day 24h Cooldown + 3 Free Lifetime + Scouts + Premium Cap)
+    # ------------------------------------------------------------------
+    def test_landlord_phone_quota_and_summary_redaction(self):
+        from CUZ.HOME import add_boardinghouse as home_add_boardinghouse
+
+        home_user_routes.db = _FAKE_DB
+        home_add_boardinghouse.db = _FAKE_DB
+        _FAKE_DB.collection("USERS").document("CUZ").collection("students").document("stu_free_1").set({
+            "user_id": "stu_free_1",
+            "university": "CUZ",
+            "role": "student",
+            "premium": False,
+        })
+        _FAKE_DB.collection("USERS").document("CUZ").collection("students").document("stu_free_2").set({
+            "user_id": "stu_free_2",
+            "university": "CUZ",
+            "role": "student",
+            "premium": False,
+        })
+        _FAKE_DB.collection("BOARDINGHOUSES").document("bh_full").set({
+            "name": "Full House",
+            "location": "Kalingalinga, Lusaka",
+            "singleroom": "unavailable",
+            "phone_number": "0971111111",
+        })
+        _FAKE_DB.collection("BOARDINGHOUSES").document("bh_a").set({
+            "name": "House A",
+            "location": "Kalingalinga, Lusaka",
+            "singleroom": "available",
+            "phone_number": "0972222222",
+            "universities": ["CUZ"],
+        })
+        _FAKE_DB.collection("BOARDINGHOUSES").document("bh_b").set({
+            "name": "House B",
+            "location": "Kalingalinga, Lusaka",
+            "singleroom": "available",
+            "phone_number": "0973333333",
+            "universities": ["CUZ"],
+        })
+        _FAKE_DB.collection("BOARDINGHOUSES").document("bh_c").set({
+            "name": "House C",
+            "location": "Kalingalinga, Lusaka",
+            "singleroom": "available",
+            "phone_number": "0974444444",
+            "universities": ["CUZ"],
+        })
+        _FAKE_DB.collection("BOARDINGHOUSES").document("bh_d").set({
+            "name": "House D",
+            "location": "Kalingalinga, Lusaka",
+            "singleroom": "available",
+            "phone_number": "0975555555",
+            "universities": ["CUZ"],
+        })
+
+        def make_req(device_token: str | None = None) -> Request:
+            headers = []
+            if device_token:
+                headers.append((b"x-device-token", device_token.encode("utf-8")))
+            return Request({"type": "http", "method": "GET", "path": "/home/boardinghouse/x/landlord-phone", "headers": headers})
+
+        def rewind_cooldown(student_id: str, dev_token: str, hours_ago: int = 25) -> None:
+            past_iso = (datetime.now(timezone.utc) - timedelta(hours=hours_ago)).isoformat()
+            _FAKE_DB.collection("USERS").document("CUZ").collection("students").document(student_id).set(
+                {"last_contact_unlocked_at": past_iso},
+                merge=True,
+            )
+            dev_key = firestore_adapter._contact_device_doc_id(dev_token)
+            if dev_key:
+                _FAKE_DB.collection("CONTACT_TRIAL_DEVICES").document(dev_key).set(
+                    {"last_unlocked_at": past_iso},
+                    merge=True,
+                )
+
+        user_1 = {"role": "student", "user_id": "stu_free_1", "university": "CUZ", "premium": False}
+        user_2 = {"role": "student", "user_id": "stu_free_2", "university": "CUZ", "premium": False}
+
+        # Summary must NEVER leak landlord phone_number before tapping Call
+        summary = asyncio.run(
+            home_user_routes.get_boardinghouse_summary(
+                id="bh_a",
+                university="CUZ",
+                student_id="stu_free_1",
+                current_user=user_1,
+            )
+        )
+        self.assertIsNone(summary.phone_number)
+
+        # Full house does NOT burn free trial unlock
+        res_full = asyncio.run(
+            home_user_routes.get_landlord_phone(
+                id="bh_full",
+                university="CUZ",
+                student_id="stu_free_1",
+                request=make_req("dev-token-alpha"),
+                current_user=user_1,
+            )
+        )
+        self.assertEqual(res_full["message"], "This boarding house is currently full.")
+
+        # 1st available house unlocks free trial (1/3 used, 2 left, 24h cooldown starts)
+        res_a1 = asyncio.run(
+            home_user_routes.get_landlord_phone(
+                id="bh_a",
+                university="CUZ",
+                student_id="stu_free_1",
+                request=make_req("dev-token-alpha"),
+                current_user=user_1,
+            )
+        )
+        self.assertEqual(res_a1["phone_number"], "0972222222")
+        self.assertEqual(res_a1["free_contacts_used"], 1)
+        self.assertEqual(res_a1["free_contacts_limit"], 3)
+        self.assertEqual(res_a1["free_contacts_remaining"], 2)
+        self.assertTrue(res_a1["free_cooldown_active"])
+        self.assertFalse(res_a1["already_unlocked"])
+
+        # Re-tapping House A anytime is idempotent (still allowed, no extra count)
+        res_a2 = asyncio.run(
+            home_user_routes.get_landlord_phone(
+                id="bh_a",
+                university="CUZ",
+                student_id="stu_free_1",
+                request=make_req("dev-token-alpha"),
+                current_user=user_1,
+            )
+        )
+        self.assertEqual(res_a2["phone_number"], "0972222222")
+        self.assertTrue(res_a2["already_unlocked"])
+
+        # 2nd distinct house within 24h triggers 403 daily_cooldown + upgrade_required
+        res_b_cd = asyncio.run(
+            home_user_routes.get_landlord_phone(
+                id="bh_b",
+                university="CUZ",
+                student_id="stu_free_1",
+                request=make_req("dev-token-alpha"),
+                current_user=user_1,
+            )
+        )
+        self.assertEqual(res_b_cd.status_code, 403)
+        cd_body = json.loads(res_b_cd.body.decode("utf-8"))
+        self.assertTrue(cd_body["upgrade_required"])
+        self.assertEqual(cd_body["reason"], "daily_cooldown")
+        self.assertTrue(cd_body["free_cooldown_active"])
+        self.assertGreater(cd_body["retry_after_seconds"], 0)
+
+        # Second account sharing the same device within 24h is also blocked by device cooldown
+        res_dup_cd = asyncio.run(
+            home_user_routes.get_landlord_phone(
+                id="bh_b",
+                university="CUZ",
+                student_id="stu_free_2",
+                request=make_req("dev-token-alpha"),
+                current_user=user_2,
+            )
+        )
+        self.assertEqual(res_dup_cd.status_code, 403)
+        self.assertEqual(json.loads(res_dup_cd.body.decode("utf-8"))["reason"], "device_daily_cooldown")
+
+        # After 24h expires, stu_free_1 unlocks House B (2/3) and then 24h later House C (3/3)
+        rewind_cooldown("stu_free_1", "dev-token-alpha", hours_ago=25)
+        res_b_free = asyncio.run(
+            home_user_routes.get_landlord_phone(
+                id="bh_b",
+                university="CUZ",
+                student_id="stu_free_1",
+                request=make_req("dev-token-alpha"),
+                current_user=user_1,
+            )
+        )
+        self.assertEqual(res_b_free["phone_number"], "0973333333")
+        self.assertEqual(res_b_free["free_contacts_used"], 2)
+        self.assertEqual(res_b_free["free_contacts_remaining"], 1)
+
+        rewind_cooldown("stu_free_1", "dev-token-alpha", hours_ago=25)
+        res_c_free = asyncio.run(
+            home_user_routes.get_landlord_phone(
+                id="bh_c",
+                university="CUZ",
+                student_id="stu_free_1",
+                request=make_req("dev-token-alpha"),
+                current_user=user_1,
+            )
+        )
+        self.assertEqual(res_c_free["phone_number"], "0974444444")
+        self.assertEqual(res_c_free["free_contacts_used"], 3)
+        self.assertEqual(res_c_free["free_contacts_remaining"], 0)
+        self.assertFalse(res_c_free["free_cooldown_active"])
+
+        # Even after 24h, 4th unique house is cut off permanently for Free tier (3/3 limit)
+        rewind_cooldown("stu_free_1", "dev-token-alpha", hours_ago=25)
+        res_d = asyncio.run(
+            home_user_routes.get_landlord_phone(
+                id="bh_d",
+                university="CUZ",
+                student_id="stu_free_1",
+                request=make_req("dev-token-alpha"),
+                current_user=user_1,
+            )
+        )
+        self.assertEqual(res_d.status_code, 403)
+        d_body = json.loads(res_d.body.decode("utf-8"))
+        self.assertTrue(d_body["upgrade_required"])
+        self.assertEqual(d_body["reason"], "free_limit_reached")
+
+        # Second account sharing the same device token is blocked by 3-house device cap
+        res_dup_dev = asyncio.run(
+            home_user_routes.get_landlord_phone(
+                id="bh_d",
+                university="CUZ",
+                student_id="stu_free_2",
+                request=make_req("dev-token-alpha"),
+                current_user=user_2,
+            )
+        )
+        self.assertEqual(res_dup_dev.status_code, 403)
+        dup_body = json.loads(res_dup_dev.body.decode("utf-8"))
+        self.assertTrue(dup_body["upgrade_required"])
+        self.assertEqual(dup_body["reason"], "device_free_limit_reached")
+
+        # Live Availability Scouts: unlocked student can report 'full'; un-unlocked student gets 403
+        with self.assertRaises(HTTPException) as ctx_unauth_scout:
+            asyncio.run(
+                home_user_routes.submit_availability_report(
+                    id="bh_a",
+                    payload=home_user_routes.AvailabilityReportPayload(
+                        university="CUZ",
+                        student_id="stu_free_2",
+                        status="full",
+                    ),
+                    current_user=user_2,
+                )
+            )
+        self.assertEqual(ctx_unauth_scout.exception.status_code, 403)
+
+        # Grant stu_free_2 an unlock on its own device so 2 distinct callers report bh_a full
+        res_s2_a = asyncio.run(
+            home_user_routes.get_landlord_phone(
+                id="bh_a",
+                university="CUZ",
+                student_id="stu_free_2",
+                request=make_req("dev-token-beta"),
+                current_user=user_2,
+            )
+        )
+        self.assertEqual(res_s2_a["phone_number"], "0972222222")
+
+        r1 = asyncio.run(
+            home_user_routes.submit_availability_report(
+                id="bh_a",
+                payload=home_user_routes.AvailabilityReportPayload(
+                    university="CUZ",
+                    student_id="stu_free_1",
+                    status="full",
+                ),
+                current_user=user_1,
+            )
+        )
+        r2 = asyncio.run(
+            home_user_routes.submit_availability_report(
+                id="bh_a",
+                payload=home_user_routes.AvailabilityReportPayload(
+                    university="CUZ",
+                    student_id="stu_free_2",
+                    status="full",
+                ),
+                current_user=user_2,
+            )
+        )
+        self.assertTrue(r1["ok"])
+        self.assertTrue(r2["ok"])
+
+        # House stays available in DB until Admin confirms!
+        self.assertEqual(_FAKE_DB.collection("BOARDINGHOUSES").document("bh_a").get().to_dict()["singleroom"], "available")
+
+        # Admin queue shows bh_a as priority (2 full reports) with landlord phone
+        admin_user = {"role": "admin", "user_id": "adminL-id", "university": "ALL"}
+        admin_queue = asyncio.run(
+            home_add_boardinghouse.admin_list_availability_reports(include_resolved=False, current_user=admin_user)
+        )
+        self.assertEqual(admin_queue["priority_count"], 1)
+        self.assertEqual(admin_queue["data"][0]["house_id"], "bh_a")
+        self.assertEqual(admin_queue["data"][0]["full_count"], 2)
+        self.assertEqual(admin_queue["data"][0]["landlord_phone"], "0972222222")
+
+        # Admin calls landlord, confirms full & resolves
+        with patch.object(home_add_boardinghouse, "broadcast_boardinghouse_notification", return_value={"notified_universities": ["CUZ"]}):
+            res_resolve = asyncio.run(
+                home_add_boardinghouse.admin_resolve_availability_report(
+                    house_id="bh_a",
+                    payload={"action": "confirmed_full", "mark_open_rooms_full": True},
+                    current_user=admin_user,
+                )
+            )
+        self.assertTrue(res_resolve["ok"])
+        self.assertEqual(res_resolve["resolved_reports"], 2)
+        self.assertEqual(res_resolve["rooms_marked_full"], ["singleroom"])
+        self.assertEqual(_FAKE_DB.collection("BOARDINGHOUSES").document("bh_a").get().to_dict()["singleroom"], "Unavailable")
+
+        admin_queue_after = asyncio.run(
+            home_add_boardinghouse.admin_list_availability_reports(include_resolved=False, current_user=admin_user)
+        )
+        self.assertEqual(admin_queue_after["total"], 0)
+
+        # Upgrading user_1 to active Premium unlocks House D immediately (up to 15/mo)
+        user_1_prem = {"role": "student", "user_id": "stu_free_1", "university": "CUZ", "premium": True}
+        res_d_prem = asyncio.run(
+            home_user_routes.get_landlord_phone(
+                id="bh_d",
+                university="CUZ",
+                student_id="stu_free_1",
+                request=make_req("dev-token-alpha"),
+                current_user=user_1_prem,
+            )
+        )
+        self.assertEqual(res_d_prem["phone_number"], "0975555555")
+        self.assertEqual(res_d_prem["premium_contacts_used"], 1)
+        self.assertEqual(res_d_prem["premium_contacts_limit"], 15)
+
+        # Premium monthly anti-scraping cap (blocks after 15 distinct houses)
+        for idx in range(2, 16):
+            hid = f"bh_p_{idx}"
+            _FAKE_DB.collection("BOARDINGHOUSES").document(hid).set({
+                "name": f"House {idx}",
+                "location": "Kalingalinga",
+                "singleroom": "available",
+                "phone_number": f"0970000{idx:03d}",
+            })
+            res_p = asyncio.run(
+                home_user_routes.get_landlord_phone(
+                    id=hid,
+                    university="CUZ",
+                    student_id="stu_free_1",
+                    request=make_req("dev-token-alpha"),
+                    current_user=user_1_prem,
+                )
+            )
+            self.assertEqual(res_p["premium_contacts_used"], idx)
+
+        _FAKE_DB.collection("BOARDINGHOUSES").document("bh_p_16").set({
+            "name": "House 16",
+            "location": "Kalingalinga",
+            "singleroom": "available",
+            "phone_number": "0970000016",
+        })
+        res_cap = asyncio.run(
+            home_user_routes.get_landlord_phone(
+                id="bh_p_16",
+                university="CUZ",
+                student_id="stu_free_1",
+                request=make_req("dev-token-alpha"),
+                current_user=user_1_prem,
+            )
+        )
+        self.assertEqual(res_cap.status_code, 429)
+        self.assertEqual(json.loads(res_cap.body.decode("utf-8"))["reason"], "premium_limit_reached")
+
+        # Quote endpoint includes live contact quota counters
+        q_cap = payment_orchestrator.get_subscription_quote("stu_free_1", "CUZ")
+        self.assertEqual(q_cap["free_contacts_used"], 3)
+        self.assertEqual(q_cap["free_contacts_limit"], 3)
+        self.assertEqual(q_cap["free_contacts_remaining"], 0)
+        self.assertEqual(q_cap["premium_contacts_used"], 15)
+        self.assertEqual(q_cap["premium_contacts_remaining"], 0)
+        self.assertIn("bh_a", q_cap["free_contact_houses"])
 
 
 if __name__ == "__main__":

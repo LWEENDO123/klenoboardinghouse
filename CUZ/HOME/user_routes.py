@@ -5,7 +5,9 @@ import re
 from typing import Optional, List
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Query, Depends, HTTPException
+from fastapi import APIRouter, Body, Query, Depends, HTTPException, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 from CUZ.yearbook.profile.storage import s3_client, RAILWAY_BUCKET 
 
 
@@ -17,7 +19,17 @@ from CUZ.core.config import expand_university_aliases
 from CUZ.HOME.models import BoardingHouseHomepage, BoardingHouseSummary
 from CUZ.HOME.security import get_current_user, get_premium_student
 from CUZ.USERS.security import get_admin_or_landlord
+from CUZ.payment.firestore_adapter import (
+    get_student_record,
+    reveal_landlord_contact_atomic,
+    save_availability_report,
+    _normalize_id_list,
+)
 from CUZ.routers.region_router import build_yango_link, build_yango_link_bundle, get_boardinghouse_coords, resolve_region_offset
+
+FREE_CONTACT_UNLOCK_LIMIT = 3
+FREE_CONTACT_COOLDOWN_HOURS = 24
+PREMIUM_MONTHLY_CONTACT_LIMIT = 15
 from CUZ.utils.commute import commute_for_house, pick_campus
 from CUZ.utils.token_utils import build_opaque_yango_response, generate_location_token, decode_location_token
 
@@ -68,8 +80,20 @@ def normalize_media_url(url: str) -> str:
     return f"/media/{url}" if not url.startswith("/media/") else url
 
 
-# ---------------------------
-# Helper: Validate student identity
+def resolve_student_university(university: str, student_id: str) -> str:
+    """Resolve and verify the Firestore university collection containing `student_id`."""
+    if not university:
+        raise HTTPException(status_code=400, detail="University is required")
+    try:
+        candidates = expand_university_aliases([university]) or [university]
+        for uni_candidate in candidates:
+            user_ref = db.collection("USERS").document(uni_candidate).collection("students").document(student_id)
+            if user_ref.get().exists:
+                return uni_candidate
+    except Exception:
+        logger.exception("Firestore error resolving student uni=%s student_id=%s", university, student_id)
+        raise HTTPException(status_code=500, detail="Error validating student identity")
+    raise HTTPException(status_code=403, detail="Invalid student identity")
 def validate_student_identity(university: str, student_id: str, requester_uni: Optional[str] = None, allow_cross_university: bool = False) -> bool:
     """
     Ensure the student exists in USERS/{university}/students/{student_id}.
@@ -770,7 +794,7 @@ async def get_boardinghouse_summary(
         "location": data.get("location", "") or "",
         "GPS_coordinates": data.get("GPS_coordinates"),
         "yango_coordinates": data.get("yango_coordinates"),
-        "phone_number": data.get("phone_number") or data.get("phoneNumber") or None,
+        "phone_number": None,  # Never expose landlord phone in detail payload; gated via /landlord-phone
         "commute": commute_map,
         "walk_minutes": picked.get("walk_minutes"),
         "distance_m": picked.get("distance_m"),
@@ -788,6 +812,23 @@ async def get_boardinghouse_summary(
 
 
 
+def _format_cooldown_duration(seconds: int) -> str:
+    mins = max(1, math.ceil(max(0, int(seconds or 0)) / 60))
+    hours, rem_mins = divmod(mins, 60)
+    if hours > 0 and rem_mins > 0:
+        return f"{hours}h {rem_mins}m"
+    if hours > 0:
+        return f"{hours}h"
+    return f"{rem_mins}m"
+
+
+class AvailabilityReportPayload(BaseModel):
+    university: str
+    student_id: str
+    status: str
+    note: Optional[str] = None
+
+
 # ---------------------------
 # GET /home/boardinghouse/{id}/landlord-phone
 #-------------------------------------------------------------------------------------------------
@@ -796,14 +837,22 @@ async def get_landlord_phone(
     id: str,
     university: str,
     student_id: str,
+    request: Request,
     current_user: dict = Depends(get_current_user),
 ):
-    validate_student_identity(current_user.get("university") or university, student_id)
+    role = current_user.get("role")
+    if role == "student" and current_user.get("user_id") != student_id:
+        raise HTTPException(status_code=403, detail="Invalid student identity")
+
+    requester_uni = current_user.get("university") or university
+    resolved_uni = requester_uni if role == "admin" else resolve_student_university(requester_uni, student_id)
 
     # Fetch boarding house document
     ref = db.collection("BOARDINGHOUSES").document(id).get()
     if not ref.exists:
         ref = db.collection("HOME").document(university).collection("BOARDHOUSE").document(id).get()
+    if not ref.exists:
+        ref = db.collection("HOME").document(university).collection("boardinghouse").document(id).get()
     if not ref.exists:
         raise HTTPException(status_code=404, detail="Boarding house not found")
 
@@ -830,10 +879,139 @@ async def get_landlord_phone(
 
     logger.debug("Normalized room statuses: %s", normalized)
 
-    # Decision logic with exact matches
+    # Check room availability BEFORE deducting any contact unlock credit
     if any(s == "available" for s in normalized):
-        logger.info("Landlord-phone logic: explicit 'available' found → returning phone number")
-        return {"phone_number": data.get("phone_number")}
+        raw_phone = str(data.get("phone_number") or data.get("phoneNumber") or "").strip()
+        if not raw_phone:
+            return {"message": "Landlord phone number is not available yet."}
+
+        if role == "admin":
+            return {
+                "phone_number": raw_phone,
+                "already_unlocked": True,
+                "is_premium": True,
+                "free_contacts_used": 0,
+                "free_contacts_limit": FREE_CONTACT_UNLOCK_LIMIT,
+                "free_contacts_remaining": FREE_CONTACT_UNLOCK_LIMIT,
+                "free_cooldown_active": False,
+                "retry_after_seconds": 0,
+                "next_free_unlock_at": None,
+                "premium_contacts_used": 0,
+                "premium_contacts_limit": PREMIUM_MONTHLY_CONTACT_LIMIT,
+            }
+
+        is_premium = bool(current_user.get("premium", False))
+        device_token = request.headers.get("x-device-token")
+        quota = reveal_landlord_contact_atomic(
+            student_id=student_id,
+            university=resolved_uni,
+            house_id=id,
+            is_premium=is_premium,
+            free_limit=FREE_CONTACT_UNLOCK_LIMIT,
+            cooldown_hours=FREE_CONTACT_COOLDOWN_HOURS,
+            premium_monthly_limit=PREMIUM_MONTHLY_CONTACT_LIMIT,
+            device_token=device_token,
+        )
+
+        if not quota["allowed"]:
+            if quota["reason"] == "premium_limit_reached":
+                msg = (
+                    f"Monthly landlord contact limit reached ({quota['premium_contacts_limit']}/{quota['premium_contacts_limit']}). "
+                    "Please contact support if you need more houses unlocked."
+                )
+                return JSONResponse(
+                    status_code=429,
+                    content={
+                        "detail": msg,
+                        "message": msg,
+                        "upgrade_required": False,
+                        "reason": quota["reason"],
+                        "free_contacts_used": quota["free_contacts_used"],
+                        "free_contacts_limit": quota["free_contacts_limit"],
+                        "free_contacts_remaining": quota["free_contacts_remaining"],
+                        "free_cooldown_active": False,
+                        "retry_after_seconds": 0,
+                        "next_free_unlock_at": None,
+                        "premium_contacts_used": quota["premium_contacts_used"],
+                        "premium_contacts_limit": quota["premium_contacts_limit"],
+                    },
+                )
+
+            if quota["reason"] in ("daily_cooldown", "device_daily_cooldown"):
+                wait_str = _format_cooldown_duration(quota.get("retry_after_seconds", 0))
+                if quota["reason"] == "device_daily_cooldown":
+                    msg = (
+                        f"A free landlord call was already used on this device in the last 24 hours. "
+                        f"Next free call unlocks in {wait_str} — or upgrade to KLENO Premium (ZMW 15 first month) to call more landlords now."
+                    )
+                else:
+                    msg = (
+                        f"You used today's free landlord call ({quota['free_contacts_used']}/{quota['free_contacts_limit']} lifetime used). "
+                        f"Next free call unlocks in {wait_str} — or upgrade to KLENO Premium (ZMW 15 first month) to unlock right now."
+                    )
+                return JSONResponse(
+                    status_code=403,
+                    content={
+                        "detail": msg,
+                        "message": msg,
+                        "upgrade_required": True,
+                        "reason": quota["reason"],
+                        "free_contacts_used": quota["free_contacts_used"],
+                        "free_contacts_limit": quota["free_contacts_limit"],
+                        "free_contacts_remaining": quota["free_contacts_remaining"],
+                        "free_cooldown_active": True,
+                        "retry_after_seconds": quota.get("retry_after_seconds", 0),
+                        "next_free_unlock_at": quota.get("next_free_unlock_at"),
+                        "premium_contacts_used": quota["premium_contacts_used"],
+                        "premium_contacts_limit": quota["premium_contacts_limit"],
+                    },
+                )
+
+            if quota["reason"] == "device_free_limit_reached":
+                msg = (
+                    f"All {quota['free_contacts_limit']} free landlord trial calls on this device have been used. "
+                    "Upgrade to KLENO Premium (ZMW 15 first month) to unlock more landlords, Google Maps & Yango."
+                )
+            else:
+                msg = (
+                    f"Free contact limit reached ({quota['free_contacts_used']}/{quota['free_contacts_limit']} used). "
+                    "Upgrade to KLENO Premium (ZMW 15 first month) to unlock more landlords, Google Maps & Yango."
+                )
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "detail": msg,
+                    "message": msg,
+                    "upgrade_required": True,
+                    "reason": quota["reason"],
+                    "free_contacts_used": quota["free_contacts_used"],
+                    "free_contacts_limit": quota["free_contacts_limit"],
+                    "free_contacts_remaining": 0,
+                    "free_cooldown_active": False,
+                    "retry_after_seconds": 0,
+                    "next_free_unlock_at": None,
+                    "premium_contacts_used": quota["premium_contacts_used"],
+                    "premium_contacts_limit": quota["premium_contacts_limit"],
+                },
+            )
+
+        logger.info(
+            "Landlord-phone unlocked: student=%s house=%s reason=%s premium=%s",
+            student_id, id, quota["reason"], is_premium,
+        )
+        return {
+            "phone_number": raw_phone,
+            "already_unlocked": quota["already_unlocked"],
+            "is_premium": quota["is_premium"],
+            "free_contacts_used": quota["free_contacts_used"],
+            "free_contacts_limit": quota["free_contacts_limit"],
+            "free_contacts_remaining": quota["free_contacts_remaining"],
+            "free_cooldown_active": quota.get("free_cooldown_active", False),
+            "retry_after_seconds": quota.get("retry_after_seconds", 0),
+            "next_free_unlock_at": quota.get("next_free_unlock_at"),
+            "premium_contacts_used": quota["premium_contacts_used"],
+            "premium_contacts_limit": quota["premium_contacts_limit"],
+        }
     elif normalized and all(s == "unavailable" for s in normalized):
         logger.info("Landlord-phone logic: all 'unavailable' → returning 'full'")
         return {"message": "This boarding house is currently full."}
@@ -846,6 +1024,73 @@ async def get_landlord_phone(
     else:
         logger.info("Landlord-phone logic: no availability information found")
         return {"message": "No availability information found."}
+
+
+@router.post("/boardinghouse/{id}/availability-report", response_model=dict)
+async def submit_availability_report(
+    id: str,
+    payload: AvailabilityReportPayload = Body(...),
+    current_user: dict = Depends(get_current_user),
+):
+    """
+    Live Availability Scout endpoint: allows a student who unlocked this boarding house's
+    landlord contact to report whether the landlord had space ('available', 'full', 'no_answer').
+    Reports go to Admin review — they never auto-hide a listing without Admin confirmation.
+    """
+    role = current_user.get("role")
+    if role == "student" and current_user.get("user_id") != payload.student_id:
+        raise HTTPException(status_code=403, detail="Invalid student identity")
+
+    clean_status = str(payload.status or "").strip().lower()
+    if clean_status not in {"full", "available", "no_answer"}:
+        raise HTTPException(status_code=400, detail="Status must be 'full', 'available', or 'no_answer'")
+
+    requester_uni = current_user.get("university") or payload.university
+    resolved_uni = requester_uni if role == "admin" else resolve_student_university(requester_uni, payload.student_id)
+
+    ref = db.collection("BOARDINGHOUSES").document(id).get()
+    if not ref.exists:
+        ref = db.collection("HOME").document(payload.university).collection("BOARDHOUSE").document(id).get()
+    if not ref.exists:
+        ref = db.collection("HOME").document(payload.university).collection("boardinghouse").document(id).get()
+    if not ref.exists:
+        raise HTTPException(status_code=404, detail="Boarding house not found")
+
+    house_data = ref.to_dict() or {}
+
+    if role == "student":
+        student_data = get_student_record(payload.student_id, resolved_uni) or {}
+        unlocked_ids = set(
+            _normalize_id_list(student_data.get("free_contact_houses"))
+            + _normalize_id_list(student_data.get("premium_contact_houses"))
+        )
+        if id not in unlocked_ids:
+            raise HTTPException(
+                status_code=403,
+                detail="Unlock and call this landlord first before reporting availability.",
+            )
+
+    saved = save_availability_report(
+        house_id=id,
+        house_data=house_data,
+        student_id=payload.student_id,
+        student_university=resolved_uni,
+        status=clean_status,
+        note=payload.note,
+    )
+
+    msg = (
+        "Reported as full. KLENO admin will verify with the landlord."
+        if clean_status == "full"
+        else "Thanks for updating KLENO with live availability!"
+    )
+    return {
+        "ok": True,
+        "house_id": id,
+        "status": clean_status,
+        "report_id": saved.get("id"),
+        "message": msg,
+    }
 
 
 
@@ -1058,245 +1303,6 @@ async def get_busstop_directions(
         "instructions": instructions,
         "service": "google"
     }
-
-
-
-@router.get("/boardinghouse/{id}", response_model=BoardingHouseSummary)
-async def get_boardinghouse_summary(
-    id: str,
-    university: str,
-    student_id: str,
-    current_user: dict = Depends(get_current_user),
-):
-    try:
-        validate_student_identity(university, student_id)
-
-        # Try global collection first
-        ref = db.collection("BOARDINGHOUSES").document(id).get()
-        if not ref.exists:
-            ref = (
-                db.collection("HOME")
-                .document(university)
-                .collection("boardinghouse")
-                .document(id)
-                .get()
-            )
-
-        if not ref.exists:
-            raise HTTPException(status_code=404, detail="Boarding house not found")
-
-        data = ref.to_dict()
-
-        # ✅ Collect all images into an album array
-        images = [
-            data.get("image_1"),
-            data.get("image_2"),
-            data.get("image_3"),
-            data.get("image_4"),
-            data.get("image_5"),
-            data.get("image_6"),
-            data.get("image_7"),
-            data.get("image_8"),
-            da
-
-        ]
-        images = [img for img in images if img]  # remove None values
-
-        return {
-            "id": id,
-            "name": data.get("name", "Unnamed"),
-            "images": images,   # ✅ new album field
-            "price_1": data.get("price_1"),
-            "price_2": data.get("price_2"),
-            "price_3": data.get("price_3"),
-            "price_4": data.get("price_4"),
-            "singleroom": data.get("singleroom"),
-            "sharedroom_2": data.get("sharedroom_2"),
-            "sharedroom_3": data.get("sharedroom_3"),
-            "sharedroom_4": data.get("sharedroom_4"),
-            "amenities": data.get("amenities", []),
-            "location": data.get("location", ""),
-            "landlord_id": data.get("landlord_id", None),  # ✅ keep landlord reference
-        }
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error fetching boarding house summary: {str(e)}")
-
-
-
-
-@router.get("/boardinghouse/{id}/landlord-phone", response_model=dict)
-async def get_landlord_phone(
-    id: str,
-    university: str,
-    student_id: str,
-    current_user: dict = Depends(get_current_user),  # ✅ allow free + premium
-):
-    # Validate student identity (both free and premium allowed)
-    validate_student_identity(university, student_id)
-
-    # Fetch boarding house document
-    ref = db.collection("BOARDINGHOUSES").document(id).get()
-    if not ref.exists:
-        ref = db.collection("HOME").document(university).collection("BOARDHOUSE").document(id).get()
-    if not ref.exists:
-        raise HTTPException(status_code=404, detail="Boarding house not found")
-
-    data = ref.to_dict() or {}
-
-    # Collect all room statuses
-    room_statuses = [
-        data.get("sharedroom_12"),
-        data.get("sharedroom_6"),
-        data.get("sharedroom_5"),
-        data.get("sharedroom_4"),
-        data.get("sharedroom_3"),
-        data.get("sharedroom_2"),
-        data.get("singleroom"),
-        data.get("apartment"),
-    ]
-
-    # Normalize statuses (lowercase, strip spaces)
-    normalized = [str(s).strip().lower() for s in room_statuses if s]
-
-    # Decision logic
-    if any("available" in s for s in normalized):
-        return {"phone_number": data.get("phone_number")}
-    elif all("unavailable" in s for s in normalized if s):
-        return {"message": "This boarding house is currently full."}
-    elif all("not supported" in s for s in normalized if s):
-        return {"message": "This boarding house is currently under processing on the shared room types."}
-    else:
-        return {"message": "No availability information found."}
-
-
-
-
-
-@router.get("", response_model=dict)
-@router.get("/", response_model=dict)
-async def get_home(
-    university: Optional[str] = None,
-    region: Optional[str] = None,
-    student_id: str = Query(...),
-    page: int = Query(1, ge=1),
-    limit: int = Query(10, ge=1, le=50),
-    filter: str = Query("all"),   # ✅ new filter param
-    current_user: dict = Depends(get_current_user),
-):
-    try:
-        # ✅ Validate student identity
-        uni = university or current_user.get("university")
-        validate_student_identity(uni, student_id)
-
-        # ✅ Determine universities to query
-        if region:
-            if region not in REGIONS:
-                raise HTTPException(status_code=400, detail="Invalid region")
-            universities = REGIONS[region]
-        elif university:
-            universities = [university]
-        else:
-            universities = [current_user.get("university")]
-
-        # ✅ Query Firestore
-        boardinghouses_ref = (
-            db.collection("BOARDINGHOUSES")
-            .where("universities", "array_contains_any", universities)
-            .get()
-        )
-
-        # ✅ Fallback to university-specific path
-        if not boardinghouses_ref:
-            boardinghouses_ref = (
-                db.collection("HOME")
-                .document(uni)
-                .collection("boardinghouse")
-                .get()
-            )
-
-        houses = [doc.to_dict() | {"id": doc.id} for doc in boardinghouses_ref]
-
-        # ✅ Apply filter
-        if filter == "new":
-            houses.sort(
-                key=lambda h: h.get("created_at"),
-                reverse=True
-            )
-
-        # ✅ Pagination math
-        total = len(houses)
-        start = (page - 1) * limit
-        end = min(start + limit, total)
-        paginated = houses[start:end]
-
-        homepage_data = []
-        for data in paginated:
-            # Compute lowest available price
-            prices = [
-                float(data.get("price_4", float("inf"))),
-                float(data.get("price_3", float("inf"))),
-                float(data.get("price_2", float("inf"))),
-                float(data.get("price_1", float("inf"))),
-            ]
-            lowest_price = min([p for p in prices if p != float("inf")], default=float("inf"))
-            price_str = str(lowest_price) if lowest_price != float("inf") else "N/A"
-
-            # Pick best available image
-            image = (
-                data.get("image_4")
-                or data.get("image_3")
-                or data.get("image_2")
-                or data.get("image_1")
-                or "default_image.jpg"
-            )
-
-            # Resolve gender
-            gender = (
-                "both"
-                if data.get("gender_both")
-                else "male"
-                if data.get("gender_male")
-                else "female"
-                if data.get("gender_female")
-                else "unknown"
-            )
-
-            homepage_data.append(
-                BoardingHouseHomepage(
-                    id=data["id"],
-                    name_boardinghouse=data.get("name", "Unnamed"),
-                    price=price_str,
-                    image=image,
-                    gender=gender,
-                    location=data.get("location", ""),
-                    rating=data.get("rating"),
-                )
-            )
-
-        # ✅ Add has_more flag for infinite scroll
-        has_more = end < total
-
-        return {
-            "data": homepage_data,
-            "total": total,
-            "current_page": page,
-            "total_pages": (total + limit - 1) // limit,
-            "has_more": has_more,
-        }
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Error fetching homepage data: {str(e)}"
-        )
-
-
-
 
 
 # ---------------------------

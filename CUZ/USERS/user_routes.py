@@ -92,6 +92,8 @@ async def student_signup(
         user_dict["role"] = "student"
         user_dict["premium"] = False
         user_dict["intro_price_used"] = False
+        user_dict["free_contact_houses"] = []
+        user_dict["free_contacts_used"] = 0
 
         # Expanded duplicate check
         from .firebase import user_exists

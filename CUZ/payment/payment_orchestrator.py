@@ -21,6 +21,8 @@ from CUZ.payment.firestore_adapter import (
     log_gateway_error,
     log_payout_atomic,
     append_payment_idempotent,
+    _normalize_id_list,
+    compute_free_cooldown_state,
 )
 from CUZ.core.security import is_student_premium_active
 
@@ -46,6 +48,9 @@ logger.setLevel(logging.INFO)
 INTRO_PRICE = 15.0
 RENEWAL_PRICE = 30.0
 SUBSCRIPTION_DAYS = 30
+FREE_CONTACT_UNLOCK_LIMIT = 3
+FREE_CONTACT_COOLDOWN_HOURS = 24
+PREMIUM_MONTHLY_CONTACT_LIMIT = 15
 
 # Backward-compatible aliases
 FULL_PRICE = RENEWAL_PRICE
@@ -81,6 +86,26 @@ def get_subscription_quote(
         else 0
     )
 
+    free_state = compute_free_cooldown_state(
+        student,
+        free_limit=FREE_CONTACT_UNLOCK_LIMIT,
+        cooldown_hours=FREE_CONTACT_COOLDOWN_HOURS,
+        now=current_time,
+    )
+    free_houses = free_state["free_houses"]
+    free_used = free_state["free_used"]
+    free_remaining = free_state["free_remaining"]
+
+    window_key = expiry_dt.date().isoformat() if expiry_dt else current_time.strftime("%Y-%m")
+    stored_window = str(student.get("premium_contact_window") or "").strip()
+    premium_houses = (
+        _normalize_id_list(student.get("premium_contact_houses"))
+        if stored_window == window_key
+        else []
+    )
+    premium_used = len(premium_houses)
+    premium_remaining = max(0, PREMIUM_MONTHLY_CONTACT_LIMIT - premium_used)
+
     return {
         "student_id": student_id,
         "university": university,
@@ -94,6 +119,17 @@ def get_subscription_quote(
         "intro_price": INTRO_PRICE,
         "renewal_price": RENEWAL_PRICE,
         "duration_days": SUBSCRIPTION_DAYS,
+        "free_contacts_used": free_used,
+        "free_contacts_limit": FREE_CONTACT_UNLOCK_LIMIT,
+        "free_contacts_remaining": free_remaining,
+        "free_contact_houses": free_houses,
+        "free_cooldown_active": False if active else free_state["cooldown_active"],
+        "free_cooldown_seconds": 0 if active else free_state["retry_after_seconds"],
+        "next_free_unlock_at": None if active else free_state["next_free_unlock_at"],
+        "premium_contacts_used": premium_used,
+        "premium_contacts_limit": PREMIUM_MONTHLY_CONTACT_LIMIT,
+        "premium_contacts_remaining": premium_remaining,
+        "premium_contact_houses": premium_houses,
     }
 
 # ------------------------------
